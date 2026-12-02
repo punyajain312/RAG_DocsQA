@@ -2,12 +2,10 @@
 
 Upload PDFs, ask questions in plain English, get answers with exact page citations and zero hallucination.
 
-[![CI](https://img.shields.io/github/actions/workflow/status/YOUR_USERNAME/rag-docqa/ci.yml?label=CI)](https://github.com/YOUR_USERNAME/rag-docqa/actions)
+[![CI](https://img.shields.io/github/actions/workflow/status/punyajain312/RAG_DocsQA/ci.yml?label=CI)](https://github.com/punyajain312/RAG_DocsQA/actions)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.111-green)](https://fastapi.tiangolo.com/)
 [![Qdrant](https://img.shields.io/badge/Qdrant-vector%20DB-red)](https://qdrant.tech/)
-
-> **Replace `YOUR_USERNAME`** in the badge URLs above once you push to GitHub.
 
 ---
 
@@ -57,8 +55,8 @@ Upload PDFs, ask questions in plain English, get answers with exact page citatio
 
 ```bash
 # 1. Clone and configure
-git clone https://github.com/YOUR_USERNAME/rag-docqa.git
-cd rag-docqa
+git clone https://github.com/punyajain312/RAG_DocsQA.git
+cd RAG_DocsQA
 cp .env.example .env
 # Open .env and set ANTHROPIC_API_KEY
 
@@ -168,7 +166,7 @@ This stack runs entirely on free tiers. Takes about 30 minutes end-to-end.
    - `QDRANT_URL` → the URL from Step 1
    - `QDRANT_API_KEY` → the key from Step 1
 5. Push and wait for the build (~10 min for the first build, models are downloaded)
-6. Note your API URL: `https://YOUR_USERNAME-docqa-api.hf.space`
+6. Note your API URL: `https://<your-hf-username>-docqa-api.hf.space`
 
 ### Step 3 — Streamlit UI (Hugging Face Spaces, free)
 
