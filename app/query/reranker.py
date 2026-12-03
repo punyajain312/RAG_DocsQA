@@ -1,18 +1,22 @@
 """Cross-encoder reranker: rescore (query, chunk) pairs and take top-N."""
 
 import logging
+from typing import TYPE_CHECKING
 
-from sentence_transformers import CrossEncoder
+if TYPE_CHECKING:  # imported for type hints only; see get_reranker
+    from sentence_transformers import CrossEncoder
 
 logger = logging.getLogger(__name__)
 
-_RERANKER: CrossEncoder | None = None
+_RERANKER: "CrossEncoder | None" = None
 _RERANKER_NAME: str = ""
 
 
-def get_reranker(model_name: str) -> CrossEncoder:
+def get_reranker(model_name: str) -> "CrossEncoder":
     global _RERANKER, _RERANKER_NAME
     if _RERANKER is None or _RERANKER_NAME != model_name:
+        from sentence_transformers import CrossEncoder  # lazy: imports PyTorch
+
         logger.info("Loading reranker model '%s'", model_name)
         _RERANKER = CrossEncoder(model_name)
         _RERANKER_NAME = model_name

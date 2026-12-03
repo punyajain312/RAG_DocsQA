@@ -1,10 +1,12 @@
 """FastAPI application: /ingest, /query, /health endpoints."""
 
+import hashlib
+import hmac
 import logging
-import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+import httpx
+from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 
 from app.config import settings
 from app.ingestion.chunker import chunk_pages
@@ -58,11 +60,16 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="RAG DocQA", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="RAG DocQA", version="1.1.0", lifespan=lifespan)
+
+# The endpoints below are plain `def`, not `async def`, on purpose. Embedding,
+# reranking and the LLM call are blocking work that takes seconds. FastAPI runs
+# a `def` endpoint in a worker thread, so other requests keep being served; the
+# same code in an `async def` would freeze the whole server until it returned.
 
 
 @app.get("/health", response_model=HealthResponse)
-async def health():
+def health():
     qdrant = _get_qdrant()
     return HealthResponse(
         status="ok",
@@ -72,13 +79,21 @@ async def health():
 
 
 @app.post("/ingest", response_model=IngestResponse)
-async def ingest(file: UploadFile = File(...)):
+def ingest(file: UploadFile = File(...), x_api_key: str | None = Header(default=None)):
+    if settings.ingest_api_key and not hmac.compare_digest(x_api_key or "", settings.ingest_api_key):
+        raise HTTPException(status_code=401, detail="A valid X-API-Key header is required to add documents")
+
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are accepted")
 
-    content = await file.read()
+    # Read one byte more than the limit: enough to know the file is too big
+    # without holding an arbitrarily large upload in memory.
+    limit = settings.max_upload_mb * 1024 * 1024
+    content = file.file.read(limit + 1)
     if not content:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    if len(content) > limit:
+        raise HTTPException(status_code=413, detail=f"PDF is larger than {settings.max_upload_mb} MB")
 
     try:
         pages = parse_pdf_bytes(content, file.filename)
@@ -92,18 +107,24 @@ async def ingest(file: UploadFile = File(...)):
     texts = [c["text"] for c in chunks]
     vectors = embed_texts(texts, settings.embedding_model)
 
-    qdrant = _get_qdrant()
-    count = upsert_chunks(qdrant, settings.qdrant_collection, chunks, vectors)
+    # The id is the hash of the file's bytes: the same file always gets the
+    # same id, and an edited file gets a new one.
+    document_id = hashlib.sha256(content).hexdigest()[:16]
+    count = upsert_chunks(_get_qdrant(), settings.qdrant_collection, chunks, vectors, document_id)
 
-    document_id = str(uuid.uuid4())
     logger.info("Ingested '%s' -> %d chunks | doc_id=%s", file.filename, count, document_id)
     return IngestResponse(document_id=document_id, chunks_indexed=count, filename=file.filename)
 
 
 @app.post("/query", response_model=QueryResponse)
-async def query(req: QueryRequest):
+def query(req: QueryRequest):
     try:
-        result = run_query(req.question, _get_llm(), top_k=req.top_k)
+        return run_query(req.question, _get_llm(), top_k=req.top_k)
     except RuntimeError as exc:
+        # Misconfiguration on our side, such as a missing API key.
         raise HTTPException(status_code=503, detail=str(exc))
-    return result
+    except httpx.HTTPError as exc:
+        # The LLM provider failed or timed out. Say so, without echoing its
+        # response, which can contain request details.
+        logger.error("LLM request failed: %s", exc)
+        raise HTTPException(status_code=502, detail="The language model did not respond. Try again.")

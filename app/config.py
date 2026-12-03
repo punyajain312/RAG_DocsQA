@@ -1,59 +1,60 @@
-"""Central configuration via pydantic-settings; all secrets loaded from .env."""
+"""Central configuration. Every setting comes from the environment or .env.
 
-from pydantic import Field
-from pydantic_settings import BaseSettings
+Field names map to environment variables case-insensitively, so
+`groq_api_key` is read from GROQ_API_KEY.
+"""
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    # Anthropic
-    anthropic_api_key: str = Field(default="", env="ANTHROPIC_API_KEY")
-    anthropic_model: str = Field(default="claude-sonnet-4-6", env="ANTHROPIC_MODEL")
-
-    # Groq (free tier — get key at console.groq.com, no credit card needed)
-    groq_api_key: str = Field(default="", env="GROQ_API_KEY")
-    groq_model: str = Field(default="llama-3.3-70b-versatile", env="GROQ_MODEL")
-
-    # Ollama (fully local, no API key)
-    ollama_base_url: str = Field(default="http://localhost:11434", env="OLLAMA_BASE_URL")
-    ollama_model: str = Field(default="llama3.2", env="OLLAMA_MODEL")
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     # LLM provider: "anthropic" | "groq" | "ollama"
-    llm_provider: str = Field(default="anthropic", env="LLM_PROVIDER")
+    llm_provider: str = "anthropic"
 
-    # Qdrant — set QDRANT_URL for cloud (e.g. Qdrant Cloud), otherwise host:port for local
-    qdrant_host: str = Field(default="localhost", env="QDRANT_HOST")
-    qdrant_port: int = Field(default=6333, env="QDRANT_PORT")
-    qdrant_url: str = Field(default="", env="QDRANT_URL")
-    qdrant_api_key: str = Field(default="", env="QDRANT_API_KEY")
-    qdrant_collection: str = Field(default="docqa", env="QDRANT_COLLECTION")
+    # Anthropic
+    anthropic_api_key: str = ""
+    anthropic_model: str = "claude-sonnet-4-6"
+
+    # Groq (free tier, key from console.groq.com)
+    groq_api_key: str = ""
+    groq_model: str = "llama-3.3-70b-versatile"
+
+    # Ollama (fully local, no API key)
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "llama3.2"
+
+    # Qdrant: set QDRANT_URL for a hosted cluster, otherwise host and port
+    qdrant_host: str = "localhost"
+    qdrant_port: int = 6333
+    qdrant_url: str = ""
+    qdrant_api_key: str = ""
+    qdrant_collection: str = "docqa"
 
     # Embedding model
-    embedding_model: str = Field(
-        default="BAAI/bge-small-en-v1.5", env="EMBEDDING_MODEL"
-    )
-    embedding_dim: int = Field(default=384, env="EMBEDDING_DIM")
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_dim: int = 384
 
     # Reranker
-    reranker_model: str = Field(
-        default="BAAI/bge-reranker-base", env="RERANKER_MODEL"
-    )
-    use_reranker: bool = Field(default=True, env="USE_RERANKER")
+    reranker_model: str = "BAAI/bge-reranker-base"
+    use_reranker: bool = True
 
     # Retrieval
-    retrieval_top_k: int = Field(default=20, env="RETRIEVAL_TOP_K")
-    rerank_top_n: int = Field(default=5, env="RERANK_TOP_N")
+    retrieval_top_k: int = 20
+    rerank_top_n: int = 5
 
     # Chunking
-    chunk_tokens: int = Field(default=500, env="CHUNK_TOKENS")
-    chunk_overlap: int = Field(default=50, env="CHUNK_OVERLAP")
+    chunk_tokens: int = 500
+    chunk_overlap: int = 50
 
-    # Logging
-    log_level: str = Field(default="INFO", env="LOG_LEVEL")
+    # Ingestion limits. A PDF larger than this is refused before it is parsed.
+    max_upload_mb: int = 20
+    # When set, POST /ingest requires this value in the X-API-Key header, so a
+    # public deployment cannot be filled with other people's documents.
+    ingest_api_key: str = ""
 
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
-        extra = "ignore"
+    log_level: str = "INFO"
 
 
 settings = Settings()

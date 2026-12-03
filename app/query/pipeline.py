@@ -13,11 +13,14 @@ from app.store.qdrant_store import get_client
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_PROMPT = """You are a precise document assistant. Answer questions using ONLY the document excerpts provided below.
+# What the model is told to say when the documents do not answer the question.
+REFUSAL = "I don't have that in the provided documents."
+
+SYSTEM_PROMPT = f"""You are a precise document assistant. Answer questions using ONLY the document excerpts provided below.
 
 Rules:
 1. Ground every claim in the provided context. Do not use outside knowledge.
-2. If the context does not contain sufficient information to answer the question, respond with exactly: "I don't have that in the provided documents."
+2. If the context does not contain sufficient information to answer the question, respond with exactly: "{REFUSAL}"
 3. After your answer, list the sources you used in the format: [Source: <filename>, Page <page>].
 4. Be concise and factual."""
 
@@ -74,8 +77,10 @@ def run_query(
     user_prompt = _build_user_prompt(question, final_chunks)
     answer = llm_client.complete(SYSTEM_PROMPT, user_prompt)
 
-    # Build citations from chunks that were actually used
-    citations = [
+    # The excerpts the model was given. When it said the documents do not
+    # answer the question, none of them supported an answer, so none is cited.
+    refused = answer.strip().strip('"').startswith(REFUSAL.rstrip("."))
+    citations = [] if refused else [
         Citation(
             source=c["source_filename"],
             page=c["page_number"],

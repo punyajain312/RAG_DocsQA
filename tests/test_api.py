@@ -1,0 +1,208 @@
+"""API tests: the real FastAPI app, a real (in-memory) Qdrant, real PDF parsing.
+
+Two things are faked, because the real ones need a model download or an API
+key: the embedding model and the LLM. The fake embedding is a bag of words,
+so text that shares words with the question still ranks highest.
+"""
+
+import hashlib
+import math
+import re
+
+import httpx
+import pymupdf
+import pytest
+from fastapi.testclient import TestClient
+from qdrant_client import QdrantClient
+
+import app.main as main
+import app.query.pipeline as pipeline
+import app.store.qdrant_store as store
+from app.config import settings
+from app.query.pipeline import REFUSAL
+
+DIM = 384
+
+
+def fake_vector(text: str) -> list[float]:
+    """One bucket per word, normalised. Shared words give a high cosine score."""
+    vec = [0.0] * DIM
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        vec[int(hashlib.md5(word.encode()).hexdigest(), 16) % DIM] += 1.0
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    return [v / norm for v in vec]
+
+
+class FakeLLM:
+    """Answers with the first excerpt it was given, or refuses."""
+
+    def __init__(self):
+        self.refuse = False
+        self.fail = False
+        self.last_prompt = ""
+
+    def complete(self, system_prompt: str, user_prompt: str) -> str:
+        self.last_prompt = user_prompt
+        if self.fail:
+            raise httpx.ConnectError("provider unreachable")
+        return REFUSAL if self.refuse else "Leave is 24 days a year. [Source: handbook.pdf, Page 1]"
+
+
+def make_pdf(*pages: str) -> bytes:
+    doc = pymupdf.open()
+    for text in pages:
+        doc.new_page().insert_text((72, 72), text)
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+@pytest.fixture
+def llm():
+    return FakeLLM()
+
+
+@pytest.fixture
+def client(monkeypatch, llm):
+    # A fresh in-memory Qdrant per test, so tests cannot affect each other.
+    monkeypatch.setattr(store, "_CLIENT", QdrantClient(":memory:"))
+    monkeypatch.setattr(main, "embed_texts", lambda texts, model: [fake_vector(t) for t in texts])
+    monkeypatch.setattr(pipeline, "embed_query", lambda q, model: fake_vector(q))
+    monkeypatch.setattr(main, "_get_llm", lambda: llm)
+    monkeypatch.setattr(settings, "use_reranker", False)
+    monkeypatch.setattr(settings, "ingest_api_key", "")
+    monkeypatch.setattr(settings, "max_upload_mb", 20)
+    with TestClient(main.app) as c:
+        yield c
+
+
+def ingest(client, name: str, data: bytes, **headers):
+    return client.post("/ingest", files={"file": (name, data, "application/pdf")}, headers=headers)
+
+
+def point_count() -> int:
+    return store._CLIENT.count(settings.qdrant_collection).count
+
+
+HANDBOOK = make_pdf(
+    "Annual leave policy. Every employee receives 24 days of paid leave a year.",
+    "Expense policy. Claims above 5000 rupees need approval from a manager.",
+)
+IT_POLICY = make_pdf("Password policy. Laptops lock after ten minutes and passwords rotate every 90 days.")
+
+
+def test_health(client):
+    body = client.get("/health").json()
+    assert body["status"] == "ok"
+    assert body["qdrant"] == "ok"
+
+
+def test_ingest_indexes_every_page(client):
+    res = ingest(client, "handbook.pdf", HANDBOOK)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["filename"] == "handbook.pdf"
+    assert body["chunks_indexed"] == 2
+    assert point_count() == 2
+
+
+def test_ingesting_the_same_file_twice_does_not_duplicate_it(client):
+    first = ingest(client, "handbook.pdf", HANDBOOK).json()
+    second = ingest(client, "handbook.pdf", HANDBOOK).json()
+    # Same bytes, same id; and still two points, not four.
+    assert first["document_id"] == second["document_id"]
+    assert point_count() == 2
+
+
+def test_a_new_version_of_a_file_replaces_the_old_one(client):
+    ingest(client, "handbook.pdf", HANDBOOK)
+    shorter = make_pdf("Annual leave policy. Every employee now receives 30 days of paid leave.")
+    res = ingest(client, "handbook.pdf", shorter).json()
+    assert res["chunks_indexed"] == 1
+    # The second page of the old version must be gone, not left behind.
+    assert point_count() == 1
+    texts = [p.payload["text"] for p in store._CLIENT.scroll(settings.qdrant_collection, limit=10)[0]]
+    assert "30 days" in texts[0]
+
+
+def test_other_files_are_untouched_by_a_reingest(client):
+    ingest(client, "handbook.pdf", HANDBOOK)
+    ingest(client, "it.pdf", IT_POLICY)
+    ingest(client, "handbook.pdf", HANDBOOK)
+    assert point_count() == 3
+
+
+def test_query_retrieves_the_matching_page_and_cites_it(client, llm):
+    ingest(client, "handbook.pdf", HANDBOOK)
+    ingest(client, "it.pdf", IT_POLICY)
+
+    res = client.post("/query", json={"question": "How many days of paid leave does an employee receive?"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["retrieved_count"] == 3
+    top = body["citations"][0]
+    assert (top["source"], top["page"]) == ("handbook.pdf", 1)
+    # The model was shown the excerpt with its source and page.
+    assert "handbook.pdf, Page 1" in llm.last_prompt
+    assert "24 days of paid leave" in llm.last_prompt
+
+
+def test_no_sources_are_cited_when_the_model_refuses(client, llm):
+    ingest(client, "handbook.pdf", HANDBOOK)
+    llm.refuse = True
+    body = client.post("/query", json={"question": "What is the capital of France?"}).json()
+    assert body["answer"] == REFUSAL
+    assert body["citations"] == []
+    assert body["retrieved_count"] == 2  # excerpts were found, just not relevant
+
+
+def test_query_with_nothing_indexed(client):
+    body = client.post("/query", json={"question": "Anything?"}).json()
+    assert body["retrieved_count"] == 0
+
+
+def test_query_validation(client):
+    assert client.post("/query", json={"question": ""}).status_code == 422
+    assert client.post("/query", json={"question": "x", "top_k": 0}).status_code == 422
+    assert client.post("/query", json={}).status_code == 422
+
+
+def test_llm_failure_is_reported_as_bad_gateway(client, llm):
+    ingest(client, "handbook.pdf", HANDBOOK)
+    llm.fail = True
+    res = client.post("/query", json={"question": "leave?"})
+    assert res.status_code == 502
+    assert "provider unreachable" not in res.text  # internals are not echoed
+
+
+def test_missing_llm_key_is_reported_as_unavailable(client, monkeypatch):
+    def no_key():
+        raise RuntimeError("GROQ_API_KEY is not set")
+
+    monkeypatch.setattr(main, "_get_llm", no_key)
+    assert client.post("/query", json={"question": "leave?"}).status_code == 503
+
+
+def test_ingest_rejects_what_is_not_a_readable_pdf(client):
+    assert ingest(client, "notes.txt", b"plain text").status_code == 400
+    assert ingest(client, "empty.pdf", b"").status_code == 400
+    assert ingest(client, "fake.pdf", b"this is not a pdf").status_code == 422
+    assert ingest(client, "blank.pdf", make_pdf("")).status_code == 422  # a page with no text
+    assert point_count() == 0
+
+
+def test_ingest_refuses_files_over_the_size_limit(client, monkeypatch):
+    monkeypatch.setattr(settings, "max_upload_mb", 1)
+    too_big = HANDBOOK + b"\0" * (1024 * 1024)
+    assert ingest(client, "big.pdf", too_big).status_code == 413
+    assert point_count() == 0
+
+
+def test_ingest_key_is_enforced_when_configured(client, monkeypatch):
+    monkeypatch.setattr(settings, "ingest_api_key", "s3cret")
+    assert ingest(client, "handbook.pdf", HANDBOOK).status_code == 401
+    assert ingest(client, "handbook.pdf", HANDBOOK, **{"X-API-Key": "wrong"}).status_code == 401
+    assert point_count() == 0
+    assert ingest(client, "handbook.pdf", HANDBOOK, **{"X-API-Key": "s3cret"}).status_code == 200
+    # Asking questions stays open: the key only guards adding documents.
+    assert client.post("/query", json={"question": "leave?"}).status_code == 200

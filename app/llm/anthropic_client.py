@@ -2,8 +2,6 @@
 
 import logging
 
-import anthropic
-
 from .base import LLMClient
 
 logger = logging.getLogger(__name__)
@@ -11,6 +9,8 @@ logger = logging.getLogger(__name__)
 
 class AnthropicClient(LLMClient):
     def __init__(self, api_key: str, model: str = "claude-sonnet-4-6"):
+        import anthropic  # lazy: only needed when this provider is selected
+
         self._client = anthropic.Anthropic(api_key=api_key)
         self._model = model
 

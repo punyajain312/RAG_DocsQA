@@ -5,7 +5,6 @@ import uuid
 
 from qdrant_client import QdrantClient
 from qdrant_client.http import models as qdrant_models
-from qdrant_client.http.exceptions import UnexpectedResponse
 
 logger = logging.getLogger(__name__)
 
@@ -29,19 +28,52 @@ def ensure_collection(
     collection_name: str,
     vector_size: int,
 ) -> None:
-    """Create collection if it does not exist."""
-    try:
-        client.get_collection(collection_name)
+    """Create the collection if it does not exist.
+
+    If Qdrant cannot be reached this raises, instead of trying to create a
+    collection on a server that is not there.
+    """
+    if client.collection_exists(collection_name):
         logger.debug("Collection '%s' already exists", collection_name)
-    except (UnexpectedResponse, Exception):
-        client.create_collection(
-            collection_name=collection_name,
-            vectors_config=qdrant_models.VectorParams(
-                size=vector_size,
-                distance=qdrant_models.Distance.COSINE,
-            ),
-        )
-        logger.info("Created collection '%s' (dim=%d)", collection_name, vector_size)
+        return
+    client.create_collection(
+        collection_name=collection_name,
+        vectors_config=qdrant_models.VectorParams(
+            size=vector_size,
+            distance=qdrant_models.Distance.COSINE,
+        ),
+    )
+    logger.info("Created collection '%s' (dim=%d)", collection_name, vector_size)
+
+
+# Fixed namespace for turning chunk ids into Qdrant point ids.
+_POINT_NAMESPACE = uuid.UUID("6f1d2c1e-8a47-4b3a-9c56-2d4f7e9b1a30")
+
+
+def point_id(source_filename: str, chunk_id: str) -> str:
+    """The Qdrant point id for one chunk.
+
+    It is derived from the chunk, not random, so indexing the same chunk again
+    overwrites the existing point instead of adding a second copy of it.
+    """
+    return str(uuid.uuid5(_POINT_NAMESPACE, f"{source_filename}:{chunk_id}"))
+
+
+def delete_document(client: QdrantClient, collection_name: str, source_filename: str) -> None:
+    """Remove every chunk of one file."""
+    client.delete(
+        collection_name=collection_name,
+        points_selector=qdrant_models.FilterSelector(
+            filter=qdrant_models.Filter(
+                must=[
+                    qdrant_models.FieldCondition(
+                        key="source_filename",
+                        match=qdrant_models.MatchValue(value=source_filename),
+                    )
+                ]
+            )
+        ),
+    )
 
 
 def upsert_chunks(
@@ -49,27 +81,36 @@ def upsert_chunks(
     collection_name: str,
     chunks: list[dict],
     vectors: list[list[float]],
+    document_id: str = "",
 ) -> int:
-    """Upsert chunk vectors with metadata payload. Returns number of points upserted."""
+    """Index the chunks of one file, replacing whatever that file had before.
+
+    Uploading a file again, edited or not, must not leave stale or duplicate
+    chunks behind: duplicates would be retrieved together and crowd other
+    sources out of the answer. So the file's old chunks are removed first.
+    Returns the number of points written.
+    """
     if not chunks:
         return 0
 
-    points = []
-    for chunk, vector in zip(chunks, vectors):
-        point_id = str(uuid.uuid4())
-        points.append(
-            qdrant_models.PointStruct(
-                id=point_id,
-                vector=vector,
-                payload={
-                    "chunk_id": chunk["chunk_id"],
-                    "source_filename": chunk["source_filename"],
-                    "page_number": chunk["page_number"],
-                    "text": chunk["text"],
-                    "token_count": chunk.get("token_count", 0),
-                },
-            )
+    for filename in {c["source_filename"] for c in chunks}:
+        delete_document(client, collection_name, filename)
+
+    points = [
+        qdrant_models.PointStruct(
+            id=point_id(chunk["source_filename"], chunk["chunk_id"]),
+            vector=vector,
+            payload={
+                "chunk_id": chunk["chunk_id"],
+                "document_id": document_id,
+                "source_filename": chunk["source_filename"],
+                "page_number": chunk["page_number"],
+                "text": chunk["text"],
+                "token_count": chunk.get("token_count", 0),
+            },
         )
+        for chunk, vector in zip(chunks, vectors)
+    ]
 
     client.upsert(collection_name=collection_name, points=points)
     logger.info("Upserted %d points into '%s'", len(points), collection_name)

@@ -1,6 +1,6 @@
 # RAG DocQA — Enterprise Document Q&A with Grounded Citations
 
-Upload PDFs, ask questions in plain English, get answers with exact page citations and zero hallucination.
+Upload PDFs, ask questions in plain English, and get answers that are drawn only from those documents, with the page each one came from. When the documents don't contain the answer, it says so instead of guessing.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/punyajain312/RAG_DocsQA/ci.yml?label=CI)](https://github.com/punyajain312/RAG_DocsQA/actions)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue)](https://www.python.org/)
@@ -122,24 +122,41 @@ python -m eval.run_eval
 | Context recall | ≥ 0.80 | The right document chunks are being retrieved |
 | Refusal accuracy | 1.00 | Unanswerable questions are correctly refused, not hallucinated |
 
-The reranker (`BAAI/bge-reranker-base`) consistently improves faithfulness and recall by ~7 percentage points vs. vector search alone. See `eval/run_eval.py` for the comparison logic.
+`python -m eval.run_eval` runs the golden set twice, with and without the reranker (`BAAI/bge-reranker-base`), and writes both sets of scores to `eval/results.md`, so the reranker's effect on your own documents is measured, not assumed.
 
 ---
 
 ## Running Tests
 
 ```bash
-pip install -r requirements.txt
-
-# Unit tests (no LLM or Qdrant needed — runs in CI on every push)
+# Unit and API tests. No PyTorch, no LLM key, no running Qdrant: about a second.
+pip install -r requirements-test.txt
 pytest tests/ -v
 
-# Eval suite (needs running services + indexed docs)
+# Eval suite (needs the full requirements, running services and indexed docs)
+pip install -r requirements-eval.txt
 pytest eval/test_eval.py -v -m eval
 
 # Full comparison table (with reranker vs without)
 python -m eval.run_eval --sample 10
 ```
+
+The API tests run the real FastAPI app against a real in-memory Qdrant and parse real PDFs. Only two things are faked, because they need a model download or an API key: the embedding model (a bag-of-words stand-in, so matching text still ranks first) and the LLM. They cover:
+
+- ingesting the same file twice does not duplicate it, and a new version replaces the old one
+- the page that answers a question is retrieved and cited
+- no sources are cited when the model says the documents don't answer the question
+- non-PDFs, unreadable PDFs, oversized files and a missing ingest key are refused
+- an LLM outage is reported as `502` without leaking the provider's error
+
+CI runs lint and these tests on every push. The eval suite runs on `main` when a `GROQ_API_KEY` or `ANTHROPIC_API_KEY` repository secret is set, and is skipped cleanly when neither is.
+
+## Behaviour worth knowing
+
+- **Re-uploading replaces.** Each chunk's id in Qdrant is derived from the file name and the chunk, not random, and a file's old chunks are removed before its new ones are written. Uploading a file again, edited or not, never leaves duplicates or stale pages behind.
+- **Endpoints do not block each other.** Embedding, reranking and the LLM call are blocking work that takes seconds. The endpoints are plain `def`, so FastAPI runs each request in a worker thread and the server keeps answering others.
+- **Limits.** PDFs over `MAX_UPLOAD_MB` (20 by default) are refused with `413`. If `INGEST_API_KEY` is set, `POST /ingest` requires it in an `X-API-Key` header. Set it on any public deployment; asking questions stays open.
+- **Heavy imports are lazy.** PyTorch is imported when the first document is embedded, not when the app starts.
 
 ---
 

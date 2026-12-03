@@ -1,18 +1,25 @@
 """Chunk text -> dense vectors via sentence-transformers."""
 
 import logging
+from typing import TYPE_CHECKING
 
-from sentence_transformers import SentenceTransformer
+if TYPE_CHECKING:  # imported for type hints only; see get_model
+    from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
 
-_MODEL: SentenceTransformer | None = None
+_MODEL: "SentenceTransformer | None" = None
 _MODEL_NAME: str = ""
 
 
-def get_model(model_name: str) -> SentenceTransformer:
+def get_model(model_name: str) -> "SentenceTransformer":
     global _MODEL, _MODEL_NAME
     if _MODEL is None or _MODEL_NAME != model_name:
+        # Imported here, not at the top of the file: sentence-transformers
+        # pulls in PyTorch, which takes seconds to import. Importing lazily
+        # keeps start-up fast and lets the API be tested without it installed.
+        from sentence_transformers import SentenceTransformer
+
         logger.info("Loading embedding model '%s'", model_name)
         _MODEL = SentenceTransformer(model_name)
         _MODEL_NAME = model_name
