@@ -143,12 +143,15 @@ The MiniLM-L-12 model is a ninth of the size of the previous reranker and better
 
 What this shows: when a question repeats the document's words, vector search alone is enough. When it is paraphrased, vector search loses the right page entirely for 3 of 18 questions, and the reranker brings all of them back into the model's context. The corpus is small (69 chunks) and 18 questions is a small sample, so read the hard-set numbers as a direction, not a precise figure.
 
-**Answers** (reranker on, local `qwen3:14b` through Ollama):
+**Answers** (reranker on, `openai/gpt-oss-120b` on Groq, the live demo's model):
 
 | Check | Result |
 |---|---|
 | Unanswerable questions refused | 8 of 8 |
-| Answerable questions answered | 45 of 45 |
+| Answerable questions answered | 44 of 45 |
+| Answers whose sources include the right page | 44 of 44 |
+
+The one miss is a wrong refusal ("What auditing standards does the company follow?"): the model said the documents did not cover it although the right page was in its context. For a system that must not invent answers, a rare over-cautious refusal is the better failure. An earlier run with a local `qwen3:14b` answered all 45.
 
 ### Run it yourself
 

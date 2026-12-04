@@ -77,8 +77,9 @@ for question, source, page_number in questions:
         if status == 200:
             print("     answer:", body["answer"][:160].replace("\n", " "))
     else:
-        # No key: retrieval still runs, then the missing key is reported.
-        check(status == 503, f"{question!r} without an LLM key is reported as unavailable ({status}, {seconds:.1f}s)")
+        # No LLM reachable: retrieval and reranking run, then the LLM call
+        # fails and is reported as 502. This still loads every model.
+        check(status == 502, f"{question!r} runs retrieval, then reports the unreachable LLM ({status}, {seconds:.1f}s)")
 
 if HAS_LLM:
     status, body, seconds = call("POST", "/api/query", {"question": "What is the capital of France?"})

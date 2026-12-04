@@ -833,6 +833,8 @@ async function loadDocs(){
     if(!d.uploads_open){
       $('dz').outerHTML='<div class="dz-off">Uploads are turned off on this public demo. Ask about the documents listed below, or run the project yourself to add your own PDFs.</div>';
       $('w-lead').textContent='Ask questions in plain English about the documents in the sidebar. Every answer cites the exact page and passage it came from.';
+      // The steps start with "Upload a PDF", which this demo does not allow.
+      document.querySelector('.step-grid').style.display='none';
     }
     if(S.docs.some(x=>x.name==='employee_handbook.pdf')){
       const box=$('examples');

@@ -103,10 +103,18 @@ jobs:
       - name: Start it with 512 MB of memory and a tenth of a CPU
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        # Without a key, the LLM address points at a port nothing listens on:
+        # retrieval and reranking still run in full (so memory is measured
+        # with every model loaded) and only the final LLM call fails.
         run: |
+          if [ -n "$GROQ_API_KEY" ]; then
+            llm="-e LLM_PROVIDER=groq -e GROQ_MODEL=openai/gpt-oss-20b -e GROQ_API_KEY"
+          else
+            llm="-e LLM_PROVIDER=ollama -e OLLAMA_BASE_URL=http://127.0.0.1:9"
+          fi
           docker run -d --name docqa -p 8000:8000 \
             --memory=512m --memory-swap=512m --cpus=0.1 \
-            -e LLM_PROVIDER=groq -e GROQ_MODEL=openai/gpt-oss-20b -e GROQ_API_KEY \
+            $llm \
             -e QDRANT_PATH=:memory: -e SEED_SAMPLE_DOCS=true -e INGEST_API_KEY=ci-only \
             -e MODEL_THREADS=1 \
             docqa
