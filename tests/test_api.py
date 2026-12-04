@@ -206,3 +206,74 @@ def test_ingest_key_is_enforced_when_configured(client, monkeypatch):
     assert ingest(client, "handbook.pdf", HANDBOOK, **{"X-API-Key": "s3cret"}).status_code == 200
     # Asking questions stays open: the key only guards adding documents.
     assert client.post("/query", json={"question": "leave?"}).status_code == 200
+
+
+def test_every_endpoint_is_also_served_under_api(client):
+    # The bundled web page calls /api/...; the same process answers it.
+    assert client.get("/api/health").json()["status"] == "ok"
+    data = make_pdf("Travel policy. Economy class is booked for flights under six hours.")
+    assert client.post("/api/ingest", files={"file": ("t.pdf", data, "application/pdf")}).status_code == 200
+    assert client.post("/api/query", json={"question": "Which class for flights?"}).status_code == 200
+
+
+def test_root_serves_the_web_page(client):
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "text/html" in r.headers["content-type"]
+
+
+def test_sample_docs_are_seeded_once_into_an_empty_collection(client, monkeypatch, tmp_path):
+    (tmp_path / "a.pdf").write_bytes(HANDBOOK)
+    (tmp_path / "b.pdf").write_bytes(IT_POLICY)
+    monkeypatch.setattr(main, "SAMPLE_DOCS_DIR", tmp_path)
+
+    main._seed_sample_docs()
+    assert point_count() == 3  # two handbook pages and one IT page
+
+    # A second start-up must not index them again.
+    main._seed_sample_docs()
+    assert point_count() == 3
+
+
+def test_embedded_qdrant_is_used_when_a_path_is_set(monkeypatch):
+    monkeypatch.setattr(store, "_CLIENT", None)
+    in_memory = store.get_client("unused-host", 6333, path=":memory:")
+    # Local mode has no server to reach, so this would fail against a host.
+    assert in_memory.get_collections().collections == []
+
+
+def test_llm_factory_picks_the_configured_provider(monkeypatch):
+    from app.llm.factory import make_llm
+    from app.llm.groq_client import GroqClient
+    from app.llm.ollama_client import OllamaClient
+
+    monkeypatch.setattr(settings, "llm_provider", "groq")
+    monkeypatch.setattr(settings, "groq_api_key", "k")
+    assert isinstance(make_llm(settings), GroqClient)
+
+    monkeypatch.setattr(settings, "llm_provider", "ollama")
+    assert isinstance(make_llm(settings), OllamaClient)
+
+    monkeypatch.setattr(settings, "llm_provider", "groq")
+    monkeypatch.setattr(settings, "groq_api_key", "")
+    with pytest.raises(RuntimeError):
+        make_llm(settings)
+
+
+def test_groq_waits_and_retries_when_rate_limited(monkeypatch):
+    import app.llm.groq_client as groq
+
+    replies = [
+        httpx.Response(429, headers={"retry-after": "2"}, request=httpx.Request("POST", groq.GROQ_API_URL)),
+        httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "ok"}}]},
+            request=httpx.Request("POST", groq.GROQ_API_URL),
+        ),
+    ]
+    waits = []
+    monkeypatch.setattr(groq.httpx, "post", lambda *a, **k: replies.pop(0))
+    monkeypatch.setattr(groq.time, "sleep", waits.append)
+
+    assert groq.GroqClient("k").complete("s", "u") == "ok"
+    assert waits == [2.0]

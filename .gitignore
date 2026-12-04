@@ -48,8 +48,8 @@ package-lock.json
 # Qdrant local storage (Docker volume — not part of source)
 qdrant_storage/
 
-# Generated eval output (reproduced by running eval)
-eval/results.md
+# Embedded Qdrant storage, when QDRANT_PATH points inside the repo
+qdrant_local/
 
 # OS
 .DS_Store

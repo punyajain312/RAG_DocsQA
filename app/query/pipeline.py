@@ -9,7 +9,7 @@ from app.llm.base import LLMClient
 from app.models import Citation, QueryResponse
 from app.query.reranker import rerank
 from app.query.retriever import retrieve
-from app.store.qdrant_store import get_client
+from app.store.qdrant_store import client_from_settings
 
 logger = logging.getLogger(__name__)
 
@@ -35,42 +35,63 @@ def _build_user_prompt(question: str, chunks: list[dict]) -> str:
     return f"Context:\n{context}\n\nQuestion: {question}"
 
 
+def is_refusal(answer: str) -> bool:
+    """True when the answer is the fixed "not in the documents" sentence."""
+    return answer.strip().strip('"').startswith(REFUSAL.rstrip("."))
+
+
+def retrieve_chunks(
+    question: str,
+    top_k: int | None = None,
+    use_reranker: bool | None = None,
+) -> tuple[list[dict], int]:
+    """The retrieval half of a query: embed, search, then rerank.
+
+    Returns the chunks that would be given to the model, best first, and how
+    many the vector search found before reranking. It is separate from
+    run_query so retrieval can be measured without calling an LLM.
+    """
+    if use_reranker is None:
+        use_reranker = settings.use_reranker
+
+    query_vector = embed_query(question, settings.embedding_model)
+    hits = retrieve(
+        client_from_settings(),
+        settings.qdrant_collection,
+        query_vector,
+        top_k=top_k or settings.retrieval_top_k,
+    )
+    if use_reranker and hits:
+        final_chunks = rerank(question, hits, settings.reranker_model, top_n=settings.rerank_top_n)
+    else:
+        final_chunks = hits[: settings.rerank_top_n]
+    return final_chunks, len(hits)
+
+
 def run_query(
     question: str,
     llm_client: LLMClient,
     top_k: int | None = None,
 ) -> QueryResponse:
     """End-to-end query: embed -> retrieve -> rerank -> generate."""
+    response, _ = answer_with_context(question, llm_client, top_k=top_k)
+    return response
+
+
+def answer_with_context(
+    question: str,
+    llm_client: LLMClient,
+    top_k: int | None = None,
+    use_reranker: bool | None = None,
+) -> tuple[QueryResponse, list[dict]]:
+    """run_query, plus the full chunks the model was shown.
+
+    The API returns only a short snippet of each source. Evaluation needs the
+    whole text the answer was written from, so it calls this instead.
+    """
     t0 = time.time()
-    effective_top_k = top_k or settings.retrieval_top_k
 
-    # Embed the query
-    query_vector = embed_query(question, settings.embedding_model)
-
-    # Retrieve
-    qdrant_client = get_client(
-        settings.qdrant_host, settings.qdrant_port,
-        url=settings.qdrant_url, api_key=settings.qdrant_api_key,
-    )
-    hits = retrieve(
-        qdrant_client,
-        settings.qdrant_collection,
-        query_vector,
-        top_k=effective_top_k,
-    )
-    retrieved_count = len(hits)
-
-    # Rerank
-    if settings.use_reranker and hits:
-        final_chunks = rerank(
-            question,
-            hits,
-            settings.reranker_model,
-            top_n=settings.rerank_top_n,
-        )
-    else:
-        final_chunks = hits[: settings.rerank_top_n]
-
+    final_chunks, retrieved_count = retrieve_chunks(question, top_k=top_k, use_reranker=use_reranker)
     reranked_count = len(final_chunks)
 
     # Generate
@@ -79,7 +100,7 @@ def run_query(
 
     # The excerpts the model was given. When it said the documents do not
     # answer the question, none of them supported an answer, so none is cited.
-    refused = answer.strip().strip('"').startswith(REFUSAL.rstrip("."))
+    refused = is_refusal(answer)
     citations = [] if refused else [
         Citation(
             source=c["source_filename"],
@@ -96,9 +117,10 @@ def run_query(
         elapsed, retrieved_count, reranked_count,
     )
 
-    return QueryResponse(
+    response = QueryResponse(
         answer=answer,
         citations=citations,
         retrieved_count=retrieved_count,
         reranked_count=reranked_count,
     )
+    return response, final_chunks

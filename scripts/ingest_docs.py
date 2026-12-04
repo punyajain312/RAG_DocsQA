@@ -14,7 +14,7 @@ from app.config import settings
 from app.ingestion.chunker import chunk_pages
 from app.ingestion.embedder import embed_texts
 from app.ingestion.parser import parse_pdf_bytes
-from app.store.qdrant_store import ensure_collection, get_client, upsert_chunks
+from app.store.qdrant_store import client_from_settings, ensure_collection, upsert_chunks
 
 
 def main() -> None:
@@ -24,12 +24,7 @@ def main() -> None:
         print("No PDFs in data/. Run 'python scripts/create_sample_docs.py' first.")
         sys.exit(1)
 
-    qdrant = get_client(
-        settings.qdrant_host,
-        settings.qdrant_port,
-        url=settings.qdrant_url,
-        api_key=settings.qdrant_api_key,
-    )
+    qdrant = client_from_settings()
     ensure_collection(qdrant, settings.qdrant_collection, settings.embedding_dim)
 
     for pdf_path in sorted(pdfs):

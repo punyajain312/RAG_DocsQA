@@ -1,196 +1,255 @@
-"""Run the full pipeline over the golden set and compute RAGAS + DeepEval metrics.
+"""Evaluate the pipeline on the golden set and write eval/results.md.
+
+Three parts, each cheaper than the next:
+
+1. Retrieval (no LLM): where the page holding the answer lands, with and
+   without the reranker. Exact and repeatable.
+2. Answers (the configured LLM): whether unanswerable questions are refused
+   and answerable ones are answered and cite the right page.
+3. RAGAS (the configured LLM as judge), only with --ragas N: faithfulness,
+   answer relevancy and context recall on the first N answerable questions.
 
 Usage:
-    python -m eval.run_eval [--sample N] [--no-reranker] [--output eval/results.md]
+    python -m eval.run_eval                # parts 1 and 2
+    python -m eval.run_eval --no-llm       # part 1 only
+    python -m eval.run_eval --ragas 10     # all three
 """
 
 import argparse
-import json
-import logging
-import os
-import sys
+from datetime import date
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
+from eval.common import index_sample_docs, load_golden_set
+from eval.retrieval_eval import measure, split_by_difficulty
 
-logging.basicConfig(level=logging.WARNING)
-
-GOLDEN_SET_PATH = Path(__file__).parent / "golden_set.jsonl"
 RESULTS_PATH = Path(__file__).parent / "results.md"
 
-
-def load_golden_set(path: Path, sample: int | None = None) -> list[dict]:
-    items = []
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                items.append(json.loads(line))
-    if sample:
-        items = items[:sample]
-    return items
+RAGAS_THRESHOLDS = {"faithfulness": 0.85, "answer_relevancy": 0.80, "context_recall": 0.80}
 
 
-def run_pipeline_over_golden_set(items: list[dict]) -> list[dict]:
+def answer_all(items: list[dict]) -> list[dict]:
+    """Run every question through the full pipeline with the configured LLM."""
     from app.config import settings
-    from app.llm.anthropic_client import AnthropicClient
-    from app.llm.ollama_client import OllamaClient
-    from app.query.pipeline import run_query
+    from app.llm.factory import make_llm
+    from app.query.pipeline import answer_with_context, is_refusal
 
-    if settings.llm_provider == "ollama":
-        llm = OllamaClient(settings.ollama_base_url, settings.ollama_model)
-    else:
-        llm = AnthropicClient(settings.anthropic_api_key, settings.anthropic_model)
-
-    results = []
+    llm = make_llm(settings)
+    rows = []
     for i, item in enumerate(items, 1):
         print(f"  [{i}/{len(items)}] {item['question'][:70]}")
-        try:
-            resp = run_query(item["question"], llm)
-            results.append(
-                {
-                    "question": item["question"],
-                    "answer": resp.answer,
-                    "contexts": [c.text_snippet for c in resp.citations],
-                    "ground_truth": item["ground_truth"],
-                    "expected_source": item.get("expected_source"),
-                    "retrieved_count": resp.retrieved_count,
-                    "reranked_count": resp.reranked_count,
-                }
-            )
-        except Exception as exc:
-            print(f"    ERROR: {exc}")
-            results.append(
-                {
-                    "question": item["question"],
-                    "answer": f"ERROR: {exc}",
-                    "contexts": [],
-                    "ground_truth": item["ground_truth"],
-                    "expected_source": item.get("expected_source"),
-                    "retrieved_count": 0,
-                    "reranked_count": 0,
-                }
-            )
-    return results
-
-
-def compute_ragas(results: list[dict]) -> dict:
-    try:
-        from datasets import Dataset
-        from ragas import evaluate
-        from ragas.metrics import (
-            answer_relevancy,
-            context_precision,
-            context_recall,
-            faithfulness,
+        response, chunks = answer_with_context(item["question"], llm)
+        rows.append(
+            {
+                **item,
+                "answer": response.answer,
+                "refused": is_refusal(response.answer),
+                "contexts": [c["text"] for c in chunks],
+                "cited": [(c.source, c.page) for c in response.citations],
+            }
         )
-
-        data = {
-            "question": [r["question"] for r in results],
-            "answer": [r["answer"] for r in results],
-            "contexts": [r["contexts"] if r["contexts"] else [""] for r in results],
-            "ground_truth": [r["ground_truth"] for r in results],
-        }
-        dataset = Dataset.from_dict(data)
-        score = evaluate(
-            dataset,
-            metrics=[faithfulness, answer_relevancy, context_precision, context_recall],
-        )
-        return {
-            "faithfulness": round(float(score["faithfulness"]), 4),
-            "answer_relevancy": round(float(score["answer_relevancy"]), 4),
-            "context_precision": round(float(score["context_precision"]), 4),
-            "context_recall": round(float(score["context_recall"]), 4),
-        }
-    except Exception as exc:
-        print(f"  RAGAS evaluation failed: {exc}")
-        return {}
+    return rows
 
 
-def compute_refusal_accuracy(results: list[dict]) -> float:
-    """Fraction of unanswerable questions correctly refused."""
-    unanswerable = [r for r in results if r["expected_source"] is None]
-    if not unanswerable:
-        return 1.0
-    refusals = [
-        r for r in unanswerable
-        if "don't have" in r["answer"].lower() or "not in the provided" in r["answer"].lower()
+def score_answers(rows: list[dict]) -> dict:
+    """Refusal and citation rates. Needs no judge: both are exact checks."""
+    unanswerable = [r for r in rows if not r.get("expected_source")]
+    answerable = [r for r in rows if r.get("expected_source")]
+    answered = [r for r in answerable if not r["refused"]]
+    cited_right = [
+        r for r in answered if (r["expected_source"], r["expected_page"]) in r["cited"]
     ]
-    return round(len(refusals) / len(unanswerable), 4)
-
-
-def write_results_md(
-    ragas_metrics: dict,
-    ragas_no_reranker: dict,
-    refusal_accuracy: float,
-    n_total: int,
-    output_path: Path,
-) -> None:
-    lines = [
-        "# RAG DocQA — Evaluation Results\n",
-        f"Total questions evaluated: {n_total}\n",
-        "## Metrics\n",
-        "| Metric | With Reranker | Without Reranker | Threshold |",
-        "|---|---|---|---|",
-    ]
-    thresholds = {
-        "faithfulness": 0.85,
-        "answer_relevancy": 0.80,
-        "context_precision": "-",
-        "context_recall": 0.80,
+    return {
+        "unanswerable": len(unanswerable),
+        "refused_correctly": sum(1 for r in unanswerable if r["refused"]),
+        "answerable": len(answerable),
+        "answered": len(answered),
+        "wrongly_refused": [r["question"] for r in answerable if r["refused"]],
+        "wrongly_answered": [r["question"] for r in unanswerable if not r["refused"]],
+        "right_page_among_sources": len(cited_right),
     }
-    for metric, threshold in thresholds.items():
-        with_val = ragas_metrics.get(metric, "N/A")
-        without_val = ragas_no_reranker.get(metric, "N/A")
-        lines.append(f"| {metric} | {with_val} | {without_val} | {threshold} |")
 
+
+def judge_models():
+    """The LLM and embedding model RAGAS should judge with.
+
+    RAGAS defaults to OpenAI. This points it at the provider the app itself
+    is configured for, so no extra account is needed.
+    """
+    from langchain_huggingface import HuggingFaceEmbeddings
+    from ragas.embeddings import LangchainEmbeddingsWrapper
+    from ragas.llms import LangchainLLMWrapper
+
+    from app.config import settings
+
+    if settings.llm_provider == "anthropic":
+        from langchain_anthropic import ChatAnthropic
+
+        chat = ChatAnthropic(
+            model=settings.anthropic_model, api_key=settings.anthropic_api_key, temperature=0
+        )
+    else:
+        # Groq and Ollama both speak the OpenAI chat API.
+        from langchain_openai import ChatOpenAI
+
+        if settings.llm_provider == "groq":
+            base_url, key, model = (
+                "https://api.groq.com/openai/v1", settings.groq_api_key, settings.groq_model
+            )
+        else:
+            base_url, key, model = (
+                f"{settings.ollama_base_url.rstrip('/')}/v1", "ollama", settings.ollama_model
+            )
+        chat = ChatOpenAI(base_url=base_url, api_key=key, model=model, temperature=0)
+
+    embeddings = HuggingFaceEmbeddings(model_name=settings.embedding_model)
+    return LangchainLLMWrapper(chat), LangchainEmbeddingsWrapper(embeddings)
+
+
+def compute_ragas(rows: list[dict]) -> dict:
+    """RAGAS scores for answered questions. Slow: several judge calls each."""
+    from datasets import Dataset
+    from ragas import evaluate
+    from ragas.metrics import answer_relevancy, context_recall, faithfulness
+
+    llm, embeddings = judge_models()
+    dataset = Dataset.from_dict(
+        {
+            "question": [r["question"] for r in rows],
+            "answer": [r["answer"] for r in rows],
+            "contexts": [r["contexts"] for r in rows],
+            "ground_truth": [r["ground_truth"] for r in rows],
+        }
+    )
+    scores = evaluate(
+        dataset,
+        metrics=[faithfulness, answer_relevancy, context_recall],
+        llm=llm,
+        embeddings=embeddings,
+    ).to_pandas()
+    return {
+        name: round(float(scores[name].mean()), 4)
+        for name in ("faithfulness", "answer_relevancy", "context_recall")
+    }
+
+
+def llm_label() -> str:
+    from app.config import settings
+
+    model = {
+        "groq": settings.groq_model,
+        "ollama": settings.ollama_model,
+        "anthropic": settings.anthropic_model,
+    }.get(settings.llm_provider, "?")
+    return f"{settings.llm_provider} / {model}"
+
+
+def write_results(retrieval: dict, answers: dict | None, ragas: dict | None, ragas_n: int) -> str:
+    from app.config import settings
+
+    top_n = settings.rerank_top_n
+    lines = [
+        "# Evaluation results",
+        "",
+        f"Run on {date.today().isoformat()} over `data/*.pdf` with `eval/golden_set.jsonl`.",
+        "Reproduce with `python -m eval.run_eval` (see the README).",
+        "",
+        "## Retrieval",
+        "",
+        "Does the page that holds the answer reach the model? No LLM is involved,",
+        "so these numbers are exact and the same on every run.",
+        f"Embeddings: `{settings.embedding_model}`. Reranker: `{settings.reranker_model}`.",
+        "",
+        f"| Questions | Retrieval | Hit@1 | Hit@{top_n} | MRR |",
+        "|---|---|---|---|---|",
+    ]
+    for group, by_mode in retrieval.items():
+        for mode, m in by_mode.items():
+            lines.append(
+                f"| {group} ({m['questions']}) | {mode} | {m['hit_at_1']:.2f} "
+                f"| {m[f'hit_at_{top_n}']:.2f} | {m['mrr']:.2f} |"
+            )
     lines += [
         "",
-        f"**Refusal accuracy (unanswerable Qs):** {refusal_accuracy}",
-        "",
-        "_Generated by eval/run_eval.py_",
+        "Standard questions reuse the documents' wording. Hard questions are",
+        "paraphrased so they share few words with the page that answers them.",
+        f"Hit@1: the right page is ranked first. Hit@{top_n}: it is among the",
+        f"{top_n} chunks given to the model. MRR: mean of 1/rank.",
     ]
-    output_path.write_text("\n".join(lines))
-    print(f"\nResults written to {output_path}")
+
+    if answers:
+        lines += [
+            "",
+            "## Answers",
+            "",
+            f"Model: `{llm_label()}`, with the reranker on.",
+            "",
+            "| Check | Result |",
+            "|---|---|",
+            f"| Unanswerable questions refused | {answers['refused_correctly']} of {answers['unanswerable']} |",
+            f"| Answerable questions answered | {answers['answered']} of {answers['answerable']} |",
+            f"| Answers whose sources include the right page | {answers['right_page_among_sources']} of {answers['answered']} |",
+        ]
+        for title, key in (("Wrongly refused", "wrongly_refused"), ("Answered but should have refused", "wrongly_answered")):
+            if answers[key]:
+                lines += ["", f"{title}:", ""] + [f"- {q}" for q in answers[key]]
+
+    if ragas:
+        lines += [
+            "",
+            "## RAGAS",
+            "",
+            f"First {ragas_n} answerable questions, judged by `{llm_label()}`.",
+            "A different judge model gives different scores.",
+            "",
+            "| Metric | Score | Threshold |",
+            "|---|---|---|",
+        ]
+        lines += [f"| {k} | {v:.2f} | {RAGAS_THRESHOLDS[k]} |" for k, v in ragas.items()]
+
+    text = "\n".join(lines) + "\n"
+    return text
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--sample", type=int, default=None, help="Subset of golden set")
-    parser.add_argument("--no-reranker", action="store_true")
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--no-llm", action="store_true", help="retrieval metrics only")
+    parser.add_argument("--ragas", type=int, default=0, metavar="N", help="also run RAGAS on N questions")
     parser.add_argument("--output", default=str(RESULTS_PATH))
     args = parser.parse_args()
 
-    sample = args.sample or int(os.environ.get("EVAL_SAMPLE_SIZE", 0)) or None
-
-    items = load_golden_set(GOLDEN_SET_PATH, sample)
-    print(f"\nEvaluating {len(items)} questions WITH reranker...")
-
-    results_with = run_pipeline_over_golden_set(items)
-    ragas_with = compute_ragas(results_with)
-
     from app.config import settings
+    from app.store.qdrant_store import client_from_settings, count_points, ensure_collection
 
-    # Run without reranker for comparison
-    print(f"\nEvaluating {len(items)} questions WITHOUT reranker...")
-    original = settings.use_reranker
-    settings.use_reranker = False
-    results_without = run_pipeline_over_golden_set(items)
-    settings.use_reranker = original
-    ragas_without = compute_ragas(results_without)
+    qdrant = client_from_settings()
+    ensure_collection(qdrant, settings.qdrant_collection, settings.embedding_dim)
+    if count_points(qdrant, settings.qdrant_collection) == 0:
+        print(f"Indexed {index_sample_docs()} chunks from data/")
 
-    refusal_acc = compute_refusal_accuracy(results_with)
+    items = load_golden_set()
 
-    print("\n=== RAGAS Results (with reranker) ===")
-    for k, v in ragas_with.items():
-        print(f"  {k}: {v}")
-    print("\n=== RAGAS Results (without reranker) ===")
-    for k, v in ragas_without.items():
-        print(f"  {k}: {v}")
-    print(f"\nRefusal accuracy: {refusal_acc}")
+    print("\nRetrieval...")
+    retrieval = {
+        group: {
+            "vector search only": measure(group_items, use_reranker=False),
+            "with reranker": measure(group_items, use_reranker=True),
+        }
+        for group, group_items in split_by_difficulty(items).items()
+    }
 
-    write_results_md(ragas_with, ragas_without, refusal_acc, len(items), Path(args.output))
-    return ragas_with, refusal_acc
+    answers = ragas = None
+    if not args.no_llm:
+        print(f"\nAnswers with {llm_label()}...")
+        rows = answer_all(items)
+        answers = score_answers(rows)
+        if args.ragas:
+            answered = [r for r in rows if r.get("expected_source") and not r["refused"]]
+            print(f"\nRAGAS on {min(args.ragas, len(answered))} answers...")
+            ragas = compute_ragas(answered[: args.ragas])
+
+    text = write_results(retrieval, answers, ragas, args.ragas)
+    Path(args.output).write_text(text)
+    print("\n" + text)
+    print(f"Written to {args.output}")
 
 
 if __name__ == "__main__":

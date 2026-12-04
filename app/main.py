@@ -1,24 +1,35 @@
-"""FastAPI application: /ingest, /query, /health endpoints."""
+"""FastAPI application: /ingest, /query, /health endpoints.
+
+Every endpoint is served twice: at the root (/query) and under /api
+(/api/query). The bundled web page calls the /api paths, so the one process
+can serve both the page and the API without a proxy in front of it.
+"""
 
 import hashlib
 import hmac
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import APIRouter, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 
 from app.config import settings
 from app.ingestion.chunker import chunk_pages
 from app.ingestion.embedder import embed_texts
 from app.ingestion.parser import parse_pdf_bytes
-from app.llm.anthropic_client import AnthropicClient
 from app.llm.base import LLMClient
-from app.llm.groq_client import GroqClient
-from app.llm.ollama_client import OllamaClient
+from app.llm.factory import make_llm
 from app.models import HealthResponse, IngestResponse, QueryRequest, QueryResponse
 from app.query.pipeline import run_query
-from app.store.qdrant_store import ensure_collection, get_client, is_healthy, upsert_chunks
+from app.store.qdrant_store import (
+    client_from_settings,
+    count_points,
+    ensure_collection,
+    is_healthy,
+    upsert_chunks,
+)
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -32,35 +43,59 @@ _llm_client: LLMClient | None = None
 def _get_llm() -> LLMClient:
     global _llm_client
     if _llm_client is None:
-        if settings.llm_provider == "groq":
-            if not settings.groq_api_key:
-                raise RuntimeError("GROQ_API_KEY is not set (get one free at console.groq.com)")
-            _llm_client = GroqClient(settings.groq_api_key, settings.groq_model)
-        elif settings.llm_provider == "ollama":
-            _llm_client = OllamaClient(settings.ollama_base_url, settings.ollama_model)
-        else:
-            if not settings.anthropic_api_key:
-                raise RuntimeError("ANTHROPIC_API_KEY is not set")
-            _llm_client = AnthropicClient(settings.anthropic_api_key, settings.anthropic_model)
+        _llm_client = make_llm(settings)
     return _llm_client
 
 
 def _get_qdrant():
-    return get_client(
-        settings.qdrant_host, settings.qdrant_port,
-        url=settings.qdrant_url, api_key=settings.qdrant_api_key,
-    )
+    return client_from_settings()
+
+
+ROOT = Path(__file__).resolve().parent.parent
+SAMPLE_DOCS_DIR = ROOT / "data"
+WEB_PAGE = ROOT / "frontend" / "index.html"
+
+
+def _index_pdf(content: bytes, filename: str) -> tuple[str, int]:
+    """Parse, chunk, embed and store one PDF. Returns (document id, chunks).
+
+    Raises ValueError when the bytes are not a PDF with readable text.
+    """
+    pages = parse_pdf_bytes(content, filename)
+    chunks = chunk_pages(pages, settings.chunk_tokens, settings.chunk_overlap)
+    if not chunks:
+        raise ValueError("No text could be extracted from the PDF")
+    vectors = embed_texts([c["text"] for c in chunks], settings.embedding_model)
+
+    # The id is the hash of the file's bytes: the same file always gets the
+    # same id, and an edited file gets a new one.
+    document_id = hashlib.sha256(content).hexdigest()[:16]
+    count = upsert_chunks(_get_qdrant(), settings.qdrant_collection, chunks, vectors, document_id)
+    return document_id, count
+
+
+def _seed_sample_docs() -> None:
+    """Index the bundled sample PDFs when the collection is empty."""
+    qdrant = _get_qdrant()
+    if count_points(qdrant, settings.qdrant_collection) > 0:
+        return
+    for pdf in sorted(SAMPLE_DOCS_DIR.glob("*.pdf")):
+        _, count = _index_pdf(pdf.read_bytes(), pdf.name)
+        logger.info("Seeded '%s' -> %d chunks", pdf.name, count)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     qdrant = _get_qdrant()
     ensure_collection(qdrant, settings.qdrant_collection, settings.embedding_dim)
+    if settings.seed_sample_docs:
+        _seed_sample_docs()
     logger.info("Service started | provider=%s reranker=%s", settings.llm_provider, settings.use_reranker)
     yield
 
 
-app = FastAPI(title="RAG DocQA", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="RAG DocQA", version="1.2.0", lifespan=lifespan)
+api = APIRouter()
 
 # The endpoints below are plain `def`, not `async def`, on purpose. Embedding,
 # reranking and the LLM call are blocking work that takes seconds. FastAPI runs
@@ -68,7 +103,7 @@ app = FastAPI(title="RAG DocQA", version="1.1.0", lifespan=lifespan)
 # same code in an `async def` would freeze the whole server until it returned.
 
 
-@app.get("/health", response_model=HealthResponse)
+@api.get("/health", response_model=HealthResponse)
 def health():
     qdrant = _get_qdrant()
     return HealthResponse(
@@ -78,7 +113,7 @@ def health():
     )
 
 
-@app.post("/ingest", response_model=IngestResponse)
+@api.post("/ingest", response_model=IngestResponse)
 def ingest(file: UploadFile = File(...), x_api_key: str | None = Header(default=None)):
     if settings.ingest_api_key and not hmac.compare_digest(x_api_key or "", settings.ingest_api_key):
         raise HTTPException(status_code=401, detail="A valid X-API-Key header is required to add documents")
@@ -96,27 +131,15 @@ def ingest(file: UploadFile = File(...), x_api_key: str | None = Header(default=
         raise HTTPException(status_code=413, detail=f"PDF is larger than {settings.max_upload_mb} MB")
 
     try:
-        pages = parse_pdf_bytes(content, file.filename)
+        document_id, count = _index_pdf(content, file.filename)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
-
-    chunks = chunk_pages(pages, settings.chunk_tokens, settings.chunk_overlap)
-    if not chunks:
-        raise HTTPException(status_code=422, detail="No text could be extracted from the PDF")
-
-    texts = [c["text"] for c in chunks]
-    vectors = embed_texts(texts, settings.embedding_model)
-
-    # The id is the hash of the file's bytes: the same file always gets the
-    # same id, and an edited file gets a new one.
-    document_id = hashlib.sha256(content).hexdigest()[:16]
-    count = upsert_chunks(_get_qdrant(), settings.qdrant_collection, chunks, vectors, document_id)
 
     logger.info("Ingested '%s' -> %d chunks | doc_id=%s", file.filename, count, document_id)
     return IngestResponse(document_id=document_id, chunks_indexed=count, filename=file.filename)
 
 
-@app.post("/query", response_model=QueryResponse)
+@api.post("/query", response_model=QueryResponse)
 def query(req: QueryRequest):
     try:
         return run_query(req.question, _get_llm(), top_k=req.top_k)
@@ -128,3 +151,15 @@ def query(req: QueryRequest):
         # response, which can contain request details.
         logger.error("LLM request failed: %s", exc)
         raise HTTPException(status_code=502, detail="The language model did not respond. Try again.")
+
+
+app.include_router(api)
+app.include_router(api, prefix="/api")
+
+
+@app.get("/", include_in_schema=False)
+def web_page():
+    """The single-page UI, when it is shipped alongside the API."""
+    if not WEB_PAGE.is_file():
+        raise HTTPException(status_code=404, detail="No web page is bundled; see /docs for the API")
+    return FileResponse(WEB_PAGE)

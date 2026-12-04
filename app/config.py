@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     # Ollama (fully local, no API key)
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.2"
+    # For models that can "think" before answering (qwen3, deepseek-r1):
+    # "true" or "false" turns that on or off. Empty leaves the model's default.
+    ollama_think: str = ""
 
     # Qdrant: set QDRANT_URL for a hosted cluster, otherwise host and port
     qdrant_host: str = "localhost"
@@ -31,6 +34,10 @@ class Settings(BaseSettings):
     qdrant_url: str = ""
     qdrant_api_key: str = ""
     qdrant_collection: str = "docqa"
+    # Embedded Qdrant, with no server: ":memory:" or a directory to keep the
+    # index in. When set it wins over the host, port and URL above. It runs
+    # inside this process, so it suits one small instance, tests and CI.
+    qdrant_path: str = ""
 
     # Embedding model
     embedding_model: str = "BAAI/bge-small-en-v1.5"
@@ -53,6 +60,9 @@ class Settings(BaseSettings):
     # When set, POST /ingest requires this value in the X-API-Key header, so a
     # public deployment cannot be filled with other people's documents.
     ingest_api_key: str = ""
+    # Index the PDFs in data/ at start-up when the collection is empty. Meant
+    # for a demo running on embedded in-memory Qdrant, which starts empty.
+    seed_sample_docs: bool = False
 
     log_level: str = "INFO"
 

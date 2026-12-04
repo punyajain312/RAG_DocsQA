@@ -9,6 +9,7 @@ ignore = ["E501"]
 [tool.pytest.ini_options]
 testpaths = ["tests", "eval"]
 markers = [
-    "eval: end-to-end evaluation tests requiring Qdrant and LLM (deselect with -m 'not eval')",
+    "retrieval: retrieval-quality checks; need the embedding and reranker models, no LLM",
+    "eval: answer checks; need an LLM (a key, or a local Ollama)",
 ]
 asyncio_mode = "auto"

@@ -14,8 +14,8 @@ Upload PDFs, ask questions in plain English, and get answers that are drawn only
 | Step | Detail |
 |---|---|
 | Upload a PDF | Text is extracted, split into 500-token chunks, embedded with `BAAI/bge-small-en-v1.5` and stored in Qdrant |
-| Ask a question | Question is embedded → top-20 chunks retrieved → reranked by `BAAI/bge-reranker-base` → top-5 sent to Claude |
-| Get an answer | Claude answers **only from the retrieved context**; if the answer isn't in the docs it says so |
+| Ask a question | Question is embedded → top-20 chunks retrieved → reranked by `BAAI/bge-reranker-base` → top-5 sent to the LLM |
+| Get an answer | The LLM (Groq, Claude or a local Ollama model) answers **only from the retrieved context**; if the answer isn't in the docs it says so |
 | Citations | Every response includes filename, page number, and text snippet for each source used |
 
 ---
@@ -38,10 +38,11 @@ Upload PDFs, ask questions in plain English, and get answers that are drawn only
                                                                     answer + citations
 
                          EVALUATION LAYER
-  ┌──────────────────────────────────────────────┐
-  │  golden_set.jsonl (32 Q/A triples)            │
-  │  ├── run_eval.py  → RAGAS metrics table        │
-  │  └── test_eval.py → pytest thresholds (CI gate)│
+  ┌────────────────────────────────────────────────┐
+  │  golden_set.jsonl (53 questions, 8 unanswerable)│
+  │  ├── retrieval_eval.py → Hit@1, Hit@5, MRR      │
+  │  ├── run_eval.py       → eval/results.md        │
+  │  └── test_*.py         → pytest gates in CI     │
   └──────────────────────────────────────────────┘
 ```
 
@@ -51,14 +52,14 @@ Upload PDFs, ask questions in plain English, and get answers that are drawn only
 
 ### Prerequisites
 - Docker + Docker Compose
-- An [Anthropic API key](https://console.anthropic.com/) **or** [Ollama](https://ollama.ai/) running locally
+- A free [Groq API key](https://console.groq.com/), an [Anthropic API key](https://console.anthropic.com/), **or** [Ollama](https://ollama.ai/) running locally
 
 ```bash
 # 1. Clone and configure
 git clone https://github.com/punyajain312/RAG_DocsQA.git
 cd RAG_DocsQA
 cp .env.example .env
-# Open .env and set ANTHROPIC_API_KEY
+# Open .env and set GROQ_API_KEY (or another provider)
 
 # 2. Start all services (Qdrant + API + UI)
 docker compose up --build
@@ -73,6 +74,17 @@ curl -X POST http://localhost:8000/ingest \
 curl -X POST http://localhost:8000/query \
   -H "Content-Type: application/json" \
   -d '{"question": "What is the notice period for resignation?"}'
+```
+
+### Without Docker
+
+Qdrant can run embedded in the API process, so one command starts everything, with the sample documents already indexed:
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -r requirements.txt
+QDRANT_PATH=:memory: SEED_SAMPLE_DOCS=true uvicorn app.main:app
+# The web page is at http://localhost:8000 and the API docs at /docs
 ```
 
 **Sample `/query` response:**
@@ -96,33 +108,56 @@ curl -X POST http://localhost:8000/query \
 
 ## Evaluation
 
+The golden set has 53 questions over the three sample documents. Each one records the page its answer is on, or that it has no answer:
+
+- **27 standard** questions, which reuse the documents' wording.
+- **18 hard** questions, paraphrased so they share few words with the page that answers them ("How long do I have to challenge a warning I was given?" for a page about appealing disciplinary decisions).
+- **8 unanswerable** questions, which the system must refuse.
+
+### Results
+
+Full output is in [`eval/results.md`](eval/results.md).
+
+**Retrieval** (no LLM involved, so exact and the same on every run):
+
+| Questions | Retrieval | Hit@1 | Hit@5 | MRR |
+|---|---|---|---|---|
+| standard (27) | vector search only | 1.00 | 1.00 | 1.00 |
+| standard (27) | with reranker | 1.00 | 1.00 | 1.00 |
+| hard (18) | vector search only | 0.67 | 0.83 | 0.73 |
+| hard (18) | with reranker | 0.83 | 1.00 | 0.90 |
+
+Hit@1 means the right page is ranked first; Hit@5 means it is among the five chunks the model is given.
+
+What this shows: when a question repeats the document's words, vector search alone is enough. When it is paraphrased, vector search loses the right page entirely for 3 of 18 questions, and the reranker brings all of them back into the model's context. The corpus is small (69 chunks) and 18 questions is a small sample, so read the hard-set numbers as a direction, not a precise figure.
+
+**Answers** (reranker on, local `qwen3:14b` through Ollama):
+
+| Check | Result |
+|---|---|
+| Unanswerable questions refused | 8 of 8 |
+| Answerable questions answered | 45 of 45 |
+
 ### Run it yourself
 
 ```bash
-# 1. Generate the three sample corporate documents
-python scripts/create_sample_docs.py
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -r requirements.txt
 
-# 2. Start services and ingest the docs (Docker must be running)
-docker compose up -d
-for pdf in data/*.pdf; do
-  curl -s -X POST http://localhost:8000/ingest -F "file=@$pdf"
-done
+# Retrieval only: no LLM, no key, no Qdrant server
+QDRANT_PATH=:memory: python -m eval.run_eval --no-llm
 
-# 3. Run the full evaluation
-python -m eval.run_eval
-# Results written to eval/results.md
+# Retrieval and answers, with whichever LLM .env configures
+QDRANT_PATH=:memory: python -m eval.run_eval
+
+# Also RAGAS faithfulness, answer relevancy and context recall on 10 questions
+pip install -r requirements-eval.txt
+QDRANT_PATH=:memory: python -m eval.run_eval --ragas 10
 ```
 
-### What gets measured
+`QDRANT_PATH=:memory:` runs Qdrant embedded in the Python process and indexes `data/*.pdf` first. Leave it out to use a running Qdrant server instead.
 
-| Metric | Threshold | What it means |
-|---|---|---|
-| Faithfulness | ≥ 0.85 | Every claim in the answer is grounded in retrieved text — no fabrication |
-| Answer relevancy | ≥ 0.80 | The answer actually addresses what was asked |
-| Context recall | ≥ 0.80 | The right document chunks are being retrieved |
-| Refusal accuracy | 1.00 | Unanswerable questions are correctly refused, not hallucinated |
-
-`python -m eval.run_eval` runs the golden set twice, with and without the reranker (`BAAI/bge-reranker-base`), and writes both sets of scores to `eval/results.md`, so the reranker's effect on your own documents is measured, not assumed.
+RAGAS uses the configured LLM as its judge, and each question costs several judge calls, so it is opt-in and not part of CI. No RAGAS scores are published here yet.
 
 ---
 
@@ -133,12 +168,11 @@ python -m eval.run_eval
 pip install -r requirements-test.txt
 pytest tests/ -v
 
-# Eval suite (needs the full requirements, running services and indexed docs)
-pip install -r requirements-eval.txt
-pytest eval/test_eval.py -v -m eval
+# Retrieval gate: needs the models (full requirements), no LLM
+QDRANT_PATH=:memory: pytest eval -m retrieval -v
 
-# Full comparison table (with reranker vs without)
-python -m eval.run_eval --sample 10
+# Answer gate: needs an LLM (a key in .env, or a local Ollama)
+QDRANT_PATH=:memory: pytest eval -m eval -v
 ```
 
 The API tests run the real FastAPI app against a real in-memory Qdrant and parse real PDFs. Only two things are faked, because they need a model download or an API key: the embedding model (a bag-of-words stand-in, so matching text still ranks first) and the LLM. They cover:
@@ -148,8 +182,13 @@ The API tests run the real FastAPI app against a real in-memory Qdrant and parse
 - no sources are cited when the model says the documents don't answer the question
 - non-PDFs, unreadable PDFs, oversized files and a missing ingest key are refused
 - an LLM outage is reported as `502` without leaking the provider's error
+- a rate-limited Groq call waits and retries
 
-CI runs lint and these tests on every push. The eval suite runs on `main` when a `GROQ_API_KEY` or `ANTHROPIC_API_KEY` repository secret is set, and is skipped cleanly when neither is.
+CI runs three jobs on every push:
+
+1. **Lint** with ruff.
+2. **Tests**: the unit and API tests above.
+3. **Evaluation gate**: the retrieval gate always runs, and fails the build if a hard question's page stops reaching the model or the reranker stops helping. The answer gate (refusals, answers, cited pages) runs on `main` when a `GROQ_API_KEY` or `ANTHROPIC_API_KEY` repository secret is set, and is skipped when neither is.
 
 ## Behaviour worth knowing
 
@@ -160,47 +199,27 @@ CI runs lint and these tests on every push. The eval suite runs on `main` when a
 
 ---
 
-## Deploy for Free
+## Deployment
 
-This stack runs entirely on free tiers. Takes about 30 minutes end-to-end.
+The demo runs as one container on a free Hugging Face Space. FastAPI serves both the API and the web page, Qdrant runs embedded and in memory inside the same process, and the three sample PDFs are indexed at start-up. The only outside service is the LLM (Groq's free tier).
 
-### Step 1 — Qdrant Cloud (vector database, free forever)
+```bash
+pip install huggingface_hub
+HF_TOKEN=hf_... GROQ_API_KEY=gsk_... python scripts/deploy_hf_space.py
+```
 
-1. Go to [cloud.qdrant.io](https://cloud.qdrant.io) → Create free cluster
-2. Copy your **cluster URL** (looks like `https://xyz.us-east-1-0.aws.cloud.qdrant.io`)
-3. Go to **API Keys** → create one and copy it
+The script creates the Space, sets its variables (`LLM_PROVIDER=groq`, `QDRANT_PATH=:memory:`, `SEED_SAMPLE_DOCS=true`) and secrets, uploads the code and prints the URL. The first build takes about 10 minutes because both models are baked into the image.
 
-### Step 2 — Backend API (Hugging Face Spaces, free)
+On the public demo, uploads need the key the script prints (`X-API-Key` header), so visitors can ask questions but cannot add documents. The index lives in memory: a restart rebuilds it from the sample PDFs and drops anything uploaded since.
 
-1. Go to [huggingface.co/new-space](https://huggingface.co/new-space)
-2. Choose **Docker** as the SDK
-3. Clone the new Space and copy these files into it:
-   - `Dockerfile`
-   - `requirements.txt`
-   - `app/` directory (the whole folder)
-4. Add secrets in Space Settings → Variables and secrets:
-   - `ANTHROPIC_API_KEY` → your key
-   - `QDRANT_URL` → the URL from Step 1
-   - `QDRANT_API_KEY` → the key from Step 1
-5. Push and wait for the build (~10 min for the first build, models are downloaded)
-6. Note your API URL: `https://<your-hf-username>-docqa-api.hf.space`
-
-### Step 3 — Streamlit UI (Hugging Face Spaces, free)
-
-1. Create another Space — choose **Streamlit** as the SDK
-2. Copy these files from `hf_spaces/ui/` into the new Space:
-   - `app.py`
-   - `requirements.txt`
-   - `README.md`
-3. Add secret: `API_URL` → the backend URL from Step 2
-4. Push — the UI will be live in under 2 minutes
+For real use, run Qdrant as a server (`docker compose up`, or Qdrant Cloud through `QDRANT_URL` and `QDRANT_API_KEY`) so the index survives restarts and can be shared by more than one API process.
 
 ---
 
 ## Design Decisions
 
 ### Two-stage retrieval: bi-encoder speed vs cross-encoder accuracy
-Dense vector search (bi-encoder) is fast but approximate — it ranks by semantic similarity in embedding space, not true relevance. The cross-encoder reranker (`BAAI/bge-reranker-base`) reads each `(query, chunk)` pair jointly, capturing fine-grained interaction. The two-stage approach — vector search for 20 candidates, reranker for top 5 — gives near-cross-encoder accuracy at bi-encoder latency.
+Dense vector search (bi-encoder) is fast but approximate — it ranks by semantic similarity in embedding space, not true relevance. The cross-encoder reranker (`BAAI/bge-reranker-base`) reads each `(query, chunk)` pair jointly, capturing fine-grained interaction. The two-stage approach, vector search for 20 candidates and then the reranker for the top 5, keeps the expensive model to 20 pairs per question. Whether it earns its cost is measured, not assumed: see the hard-question rows under [Evaluation](#evaluation).
 
 ### RAG vs fine-tuning
 Fine-tuning bakes knowledge into weights, making it stale the moment documents change and providing no citation trail. RAG keeps knowledge in the vector store, so ingest a new PDF and it's immediately queryable with full provenance.
@@ -209,10 +228,10 @@ Fine-tuning bakes knowledge into weights, making it stale the moment documents c
 500-token chunks balance context richness (too-small chunks miss cross-sentence context) against retrieval noise (too-large chunks dilute relevance scores). The 50-token overlap prevents information loss at boundaries.
 
 ### How refusal works
-The system prompt instructs the LLM to answer **only from the provided context excerpts** and to respond verbatim with `"I don't have that in the provided documents."` when evidence is absent. This is enforced at prompt level — the evaluation suite tests refusal accuracy separately on the 5 unanswerable golden-set items.
+The system prompt instructs the LLM to answer **only from the provided context excerpts** and to respond verbatim with `"I don't have that in the provided documents."` when evidence is absent. This is enforced at prompt level, and the code treats that exact sentence as a refusal: no sources are returned with it. The evaluation checks it on the 8 unanswerable golden-set questions.
 
 ### Provider abstraction
-`app/llm/base.py` defines a `LLMClient` interface. `AnthropicClient` and `OllamaClient` both implement it, making the system usable with either a hosted API or a fully local model with no code changes — just swap `LLM_PROVIDER` in `.env`.
+`app/llm/base.py` defines a `LLMClient` interface with one method. `AnthropicClient`, `GroqClient` and `OllamaClient` implement it, and `app/llm/factory.py` picks one from `LLM_PROVIDER`. The same code runs against a hosted API or a fully local model.
 
 ---
 
@@ -222,25 +241,30 @@ The system prompt instructs the LLM to answer **only from the provided context e
 app/
 ├── ingestion/    # PDF parsing (PyMuPDF), chunking (tiktoken), embedding (BGE)
 ├── query/        # Retriever, cross-encoder reranker, query pipeline
-├── store/        # Qdrant client wrapper
-├── llm/          # LLM abstraction — Anthropic and Ollama clients
-├── ui/           # Streamlit frontend
+├── store/        # Qdrant client: server, cloud or embedded
+├── llm/          # LLMClient interface; Anthropic, Groq and Ollama clients; factory
+├── ui/           # Optional Streamlit frontend
 ├── models.py     # Pydantic request/response models
 ├── config.py     # All settings via environment variables
-└── main.py       # FastAPI app — /ingest, /query, /health
+└── main.py       # FastAPI app: /ingest, /query, /health, and the web page at /
 
 eval/
-├── golden_set.jsonl   # 32 Q/A triples across 3 sample documents
-├── run_eval.py        # RAGAS metrics + refusal accuracy, writes results.md
-└── test_eval.py       # pytest wrapper — gates CI on metric thresholds
+├── golden_set.jsonl    # 53 questions: 27 standard, 18 hard, 8 unanswerable
+├── retrieval_eval.py   # Hit@1, Hit@5 and MRR with and without the reranker
+├── run_eval.py         # Retrieval, answer checks and optional RAGAS; writes results.md
+├── results.md          # The latest committed results
+├── test_retrieval.py   # CI gate on retrieval (no LLM)
+└── test_eval.py        # CI gate on answers (needs an LLM)
 
 scripts/
-└── create_sample_docs.py   # Generates the 3 sample PDFs for eval
+├── create_sample_docs.py   # Generates the 3 sample PDFs
+├── ingest_docs.py          # Indexes data/*.pdf without the API
+└── deploy_hf_space.py      # Deploys the demo to a Hugging Face Space
 
 tests/
-└── test_unit.py   # 13 deterministic tests for chunker + parser (no LLM needed)
+├── test_unit.py   # Chunker and parser
+└── test_api.py    # The API end to end, with a fake embedding model and LLM
 
-hf_spaces/
-├── ui/       # Streamlit app ready to push to HF Spaces
-└── backend/  # Deployment notes for the Docker backend Space
+frontend/
+└── index.html     # Single-page UI, served by the API at /
 ```

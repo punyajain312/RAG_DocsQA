@@ -1,6 +1,11 @@
-# Evaluation only — not needed to run the API or UI.
+# Evaluation only: not needed to run the API.
 # Install with: pip install -r requirements-eval.txt
 -r requirements.txt
-ragas>=0.1.9
-deepeval>=0.21.0
+
+# Only for `python -m eval.run_eval --ragas N`. The retrieval and answer
+# checks need nothing beyond requirements.txt.
+ragas>=0.2
 datasets>=2.19.0
+langchain-openai>=0.2
+langchain-huggingface>=0.1
+langchain-anthropic>=0.2

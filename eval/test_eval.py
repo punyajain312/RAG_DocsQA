@@ -1,190 +1,55 @@
-"""Pytest-based evaluation gate: fails build if metrics fall below thresholds.
+"""Answer gate: checks what the configured LLM does with retrieved context.
 
-Requires Qdrant + indexed documents. Skip with: pytest -m "not eval"
+Needs an LLM (LLM_PROVIDER plus its key, or a local Ollama), so CI runs it
+only when a key is configured. Run it with:
+
+    QDRANT_PATH=:memory: pytest eval -m eval
+
+EVAL_SAMPLE_SIZE limits how many answerable questions are asked (default 10).
+Every unanswerable question is always asked: there are only a few, and
+refusing them is the behaviour most worth protecting.
 """
 
-import json
 import os
-import sys
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
-GOLDEN_SET_PATH = Path(__file__).parent / "golden_set.jsonl"
-SAMPLE_SIZE = int(os.environ.get("EVAL_SAMPLE_SIZE", "10"))
-
-THRESHOLDS = {
-    "faithfulness": 0.85,
-    "answer_relevancy": 0.80,
-    "context_recall": 0.80,
-}
+from eval.common import index_sample_docs, load_golden_set
+from eval.run_eval import answer_all, score_answers
 
 pytestmark = pytest.mark.eval
 
-
-def load_sample() -> list[dict]:
-    items = []
-    with open(GOLDEN_SET_PATH) as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                items.append(json.loads(line))
-    return items[:SAMPLE_SIZE]
+SAMPLE_SIZE = int(os.environ.get("EVAL_SAMPLE_SIZE", "10"))
 
 
-def run_pipeline_sample():
+@pytest.fixture(scope="module")
+def scores():
     from app.config import settings
-    from app.llm.anthropic_client import AnthropicClient
-    from app.llm.ollama_client import OllamaClient
-    from app.query.pipeline import run_query
+    from app.store.qdrant_store import client_from_settings, count_points, ensure_collection
 
-    if settings.llm_provider == "ollama":
-        llm = OllamaClient(settings.ollama_base_url, settings.ollama_model)
-    else:
-        llm = AnthropicClient(settings.anthropic_api_key, settings.anthropic_model)
+    qdrant = client_from_settings()
+    ensure_collection(qdrant, settings.qdrant_collection, settings.embedding_dim)
+    if count_points(qdrant, settings.qdrant_collection) == 0:
+        index_sample_docs()
 
-    items = load_sample()
-    results = []
-    for item in items:
-        try:
-            resp = run_query(item["question"], llm)
-            results.append(
-                {
-                    "question": item["question"],
-                    "answer": resp.answer,
-                    "contexts": [c.text_snippet for c in resp.citations],
-                    "ground_truth": item["ground_truth"],
-                    "expected_source": item.get("expected_source"),
-                }
-            )
-        except Exception as exc:
-            results.append(
-                {
-                    "question": item["question"],
-                    "answer": f"ERROR: {exc}",
-                    "contexts": [],
-                    "ground_truth": item["ground_truth"],
-                    "expected_source": item.get("expected_source"),
-                }
-            )
-    return results
+    items = load_golden_set()
+    unanswerable = [i for i in items if not i.get("expected_source")]
+    answerable = [i for i in items if i.get("expected_source")]
+    # Take hard questions first: they are the ones a weaker setup gets wrong.
+    answerable.sort(key=lambda i: i.get("difficulty") != "hard")
+    return score_answers(answer_all(unanswerable + answerable[:SAMPLE_SIZE]))
 
 
-@pytest.fixture(scope="module")
-def eval_results():
-    return run_pipeline_sample()
+def test_unanswerable_questions_are_refused(scores):
+    rate = scores["refused_correctly"] / scores["unanswerable"]
+    assert rate >= 0.80, f"Answered instead of refusing: {scores['wrongly_answered']}"
 
 
-@pytest.fixture(scope="module")
-def ragas_scores(eval_results):
-    from datasets import Dataset
-    from ragas import evaluate
-    from ragas.metrics import answer_relevancy, context_recall, faithfulness
-
-    data = {
-        "question": [r["question"] for r in eval_results],
-        "answer": [r["answer"] for r in eval_results],
-        "contexts": [r["contexts"] if r["contexts"] else [""] for r in eval_results],
-        "ground_truth": [r["ground_truth"] for r in eval_results],
-    }
-    dataset = Dataset.from_dict(data)
-    scores = evaluate(dataset, metrics=[faithfulness, answer_relevancy, context_recall])
-    return {
-        "faithfulness": float(scores["faithfulness"]),
-        "answer_relevancy": float(scores["answer_relevancy"]),
-        "context_recall": float(scores["context_recall"]),
-    }
+def test_answerable_questions_are_answered(scores):
+    rate = scores["answered"] / scores["answerable"]
+    assert rate >= 0.90, f"Refused instead of answering: {scores['wrongly_refused']}"
 
 
-@pytest.mark.eval
-def test_faithfulness_threshold(ragas_scores):
-    score = ragas_scores["faithfulness"]
-    assert score >= THRESHOLDS["faithfulness"], (
-        f"Faithfulness {score:.3f} < threshold {THRESHOLDS['faithfulness']}"
-    )
-
-
-@pytest.mark.eval
-def test_answer_relevancy_threshold(ragas_scores):
-    score = ragas_scores["answer_relevancy"]
-    assert score >= THRESHOLDS["answer_relevancy"], (
-        f"Answer relevancy {score:.3f} < threshold {THRESHOLDS['answer_relevancy']}"
-    )
-
-
-@pytest.mark.eval
-def test_context_recall_threshold(ragas_scores):
-    score = ragas_scores["context_recall"]
-    assert score >= THRESHOLDS["context_recall"], (
-        f"Context recall {score:.3f} < threshold {THRESHOLDS['context_recall']}"
-    )
-
-
-@pytest.mark.eval
-def test_refusal_accuracy(eval_results):
-    """Custom G-Eval: unanswerable questions should be refused."""
-    unanswerable = [r for r in eval_results if r["expected_source"] is None]
-    if not unanswerable:
-        pytest.skip("No unanswerable items in this sample")
-
-    refusals = [
-        r for r in unanswerable
-        if "don't have" in r["answer"].lower()
-        or "not in the provided" in r["answer"].lower()
-        or "cannot find" in r["answer"].lower()
-    ]
-    accuracy = len(refusals) / len(unanswerable)
-    assert accuracy >= 0.80, (
-        f"Refusal accuracy {accuracy:.2f} < 0.80. "
-        f"Model answered {len(unanswerable) - len(refusals)} unanswerable questions."
-    )
-
-
-@pytest.mark.eval
-def test_deepeval_faithfulness(eval_results):
-    """DeepEval faithfulness gate."""
-    try:
-        from deepeval import evaluate as deepeval_evaluate
-        from deepeval.metrics import FaithfulnessMetric
-        from deepeval.test_case import LLMTestCase
-
-        metric = FaithfulnessMetric(threshold=THRESHOLDS["faithfulness"])
-        test_cases = [
-            LLMTestCase(
-                input=r["question"],
-                actual_output=r["answer"],
-                retrieval_context=r["contexts"] if r["contexts"] else [""],
-            )
-            for r in eval_results[:5]  # Sample 5 for cost
-        ]
-        results = deepeval_evaluate(test_cases, [metric])
-        for result in results.test_results:
-            assert result.success, f"DeepEval faithfulness failed: {result}"
-    except ImportError:
-        pytest.skip("deepeval not installed")
-
-
-@pytest.mark.eval
-def test_deepeval_answer_relevancy(eval_results):
-    """DeepEval answer relevancy gate."""
-    try:
-        from deepeval import evaluate as deepeval_evaluate
-        from deepeval.metrics import AnswerRelevancyMetric
-        from deepeval.test_case import LLMTestCase
-
-        metric = AnswerRelevancyMetric(threshold=THRESHOLDS["answer_relevancy"])
-        test_cases = [
-            LLMTestCase(
-                input=r["question"],
-                actual_output=r["answer"],
-                retrieval_context=r["contexts"] if r["contexts"] else [""],
-            )
-            for r in eval_results[:5]
-        ]
-        results = deepeval_evaluate(test_cases, [metric])
-        for result in results.test_results:
-            assert result.success, f"DeepEval answer relevancy failed: {result}"
-    except ImportError:
-        pytest.skip("deepeval not installed")
+def test_answers_cite_the_page_the_answer_is_on(scores):
+    rate = scores["right_page_among_sources"] / max(scores["answered"], 1)
+    assert rate >= 0.90

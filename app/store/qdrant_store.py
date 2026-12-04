@@ -11,16 +11,41 @@ logger = logging.getLogger(__name__)
 _CLIENT: QdrantClient | None = None
 
 
-def get_client(host: str, port: int, url: str = "", api_key: str = "") -> QdrantClient:
+def get_client(
+    host: str, port: int, url: str = "", api_key: str = "", path: str = ""
+) -> QdrantClient:
     global _CLIENT
     if _CLIENT is None:
-        if url:
+        if path == ":memory:":
+            _CLIENT = QdrantClient(":memory:")
+            logger.info("Using embedded in-memory Qdrant")
+        elif path:
+            _CLIENT = QdrantClient(path=path)
+            logger.info("Using embedded Qdrant stored in %s", path)
+        elif url:
             _CLIENT = QdrantClient(url=url, api_key=api_key or None)
             logger.info("Connected to Qdrant Cloud at %s", url)
         else:
             _CLIENT = QdrantClient(host=host, port=port)
             logger.info("Connected to Qdrant at %s:%d", host, port)
     return _CLIENT
+
+
+def client_from_settings() -> QdrantClient:
+    """The one Qdrant client of this process, built from the settings."""
+    from app.config import settings
+
+    return get_client(
+        settings.qdrant_host,
+        settings.qdrant_port,
+        url=settings.qdrant_url,
+        api_key=settings.qdrant_api_key,
+        path=settings.qdrant_path,
+    )
+
+
+def count_points(client: QdrantClient, collection_name: str) -> int:
+    return client.count(collection_name=collection_name, exact=True).count
 
 
 def ensure_collection(
