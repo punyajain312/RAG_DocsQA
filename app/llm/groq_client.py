@@ -1,7 +1,8 @@
 """Groq LLM client — free-tier cloud inference, OpenAI-compatible API.
 
 Get a free API key at console.groq.com (no credit card needed).
-Recommended model: llama-3.3-70b-versatile (free, fast, high quality).
+Default model: openai/gpt-oss-120b. Groq retires models over time; the
+live list is at GET https://api.groq.com/openai/v1/models.
 """
 
 import logging
@@ -19,7 +20,7 @@ MAX_WAIT_SECONDS = 30.0
 
 
 class GroqClient(LLMClient):
-    def __init__(self, api_key: str, model: str = "llama-3.3-70b-versatile"):
+    def __init__(self, api_key: str, model: str = "openai/gpt-oss-120b"):
         self._api_key = api_key
         self._model = model
 

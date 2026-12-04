@@ -208,6 +208,22 @@ def test_ingest_key_is_enforced_when_configured(client, monkeypatch):
     assert client.post("/query", json={"question": "leave?"}).status_code == 200
 
 
+def test_documents_lists_each_file_once_with_its_chunk_count(client):
+    assert client.get("/documents").json() == {"documents": [], "uploads_open": True}
+    ingest(client, "handbook.pdf", HANDBOOK)
+    ingest(client, "handbook.pdf", HANDBOOK)  # the same file again
+    ingest(client, "travel.pdf", make_pdf("Economy class is booked for flights under six hours."))
+    assert client.get("/documents").json()["documents"] == [
+        {"filename": "handbook.pdf", "chunks": 2},
+        {"filename": "travel.pdf", "chunks": 1},
+    ]
+
+
+def test_documents_says_uploads_are_closed_when_a_key_is_required(client, monkeypatch):
+    monkeypatch.setattr(settings, "ingest_api_key", "s3cret")
+    assert client.get("/api/documents").json()["uploads_open"] is False
+
+
 def test_every_endpoint_is_also_served_under_api(client):
     # The bundled web page calls /api/...; the same process answers it.
     assert client.get("/api/health").json()["status"] == "ok"

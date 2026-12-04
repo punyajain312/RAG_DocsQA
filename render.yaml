@@ -1,0 +1,30 @@
+# Render Blueprint for the public demo: in the Render dashboard choose
+# New -> Blueprint and pick this repository. Render asks for GROQ_API_KEY.
+#
+# One container on the free plan (512 MB, 0.1 CPU). Qdrant runs embedded and
+# in memory, and the sample PDFs in data/ are indexed at every start, so no
+# database service is needed. INGEST_API_KEY is generated: uploads need it,
+# so strangers cannot fill the demo with their own files.
+services:
+  - type: web
+    name: rag-docqa
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: LLM_PROVIDER
+        value: groq
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: GROQ_API_KEY
+        sync: false
+      - key: QDRANT_PATH
+        value: ":memory:"
+      - key: SEED_SAMPLE_DOCS
+        value: "true"
+      - key: INGEST_API_KEY
+        generateValue: true
+      # A tenth of a CPU gains nothing from more threads, only contention.
+      - key: MODEL_THREADS
+        value: "1"

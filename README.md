@@ -14,7 +14,7 @@ Upload PDFs, ask questions in plain English, and get answers that are drawn only
 | Step | Detail |
 |---|---|
 | Upload a PDF | Text is extracted, split into 500-token chunks, embedded with `BAAI/bge-small-en-v1.5` and stored in Qdrant |
-| Ask a question | Question is embedded → top-20 chunks retrieved → reranked by `BAAI/bge-reranker-base` → top-5 sent to the LLM |
+| Ask a question | Question is embedded → top-20 chunks retrieved → reranked by the cross-encoder `ms-marco-MiniLM-L-12-v2` → top-5 sent to the LLM |
 | Get an answer | The LLM (Groq, Claude or a local Ollama model) answers **only from the retrieved context**; if the answer isn't in the docs it says so |
 | Citations | Every response includes filename, page number, and text snippet for each source used |
 
@@ -31,8 +31,8 @@ Upload PDFs, ask questions in plain English, and get answers that are drawn only
 
                          QUERY PIPELINE
   ┌──────────┐  vector   ┌──────────┐  top-20  ┌──────────┐  top-5   ┌───────┐
-  │ Question │ ────────► │ Qdrant   │ ────────► │ BGE      │ ───────► │ LLM   │
-  │          │           │ search   │           │reranker  │          │Claude │
+  │ Question │ ────────► │ Qdrant   │ ────────► │ MiniLM   │ ───────► │ LLM   │
+  │          │           │ search   │           │reranker  │          │ Groq  │
   └──────────┘           └──────────┘           └──────────┘          └───────┘
                                                                            │
                                                                     answer + citations
@@ -81,7 +81,6 @@ curl -X POST http://localhost:8000/query \
 Qdrant can run embedded in the API process, so one command starts everything, with the sample documents already indexed:
 
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
 QDRANT_PATH=:memory: SEED_SAMPLE_DOCS=true uvicorn app.main:app
 # The web page is at http://localhost:8000 and the API docs at /docs
@@ -125,9 +124,22 @@ Full output is in [`eval/results.md`](eval/results.md).
 | standard (27) | vector search only | 1.00 | 1.00 | 1.00 |
 | standard (27) | with reranker | 1.00 | 1.00 | 1.00 |
 | hard (18) | vector search only | 0.67 | 0.83 | 0.73 |
-| hard (18) | with reranker | 0.83 | 1.00 | 0.90 |
+| hard (18) | with reranker | 0.94 | 1.00 | 0.97 |
 
 Hit@1 means the right page is ranked first; Hit@5 means it is among the five chunks the model is given.
+
+#### Choosing the reranker
+
+The reranker is the largest model in the server, so it decides whether the demo fits on a free host. Each candidate below was run over the same hard questions (vector search alone, for reference: Hit@1 0.67, Hit@5 0.83, MRR 0.73):
+
+| Reranker | Size | Hit@1 | Hit@5 | MRR |
+|---|---|---|---|---|
+| `BAAI/bge-reranker-base` (the previous one) | 1.1 GB | 0.83 | 1.00 | 0.90 |
+| `Xenova/ms-marco-MiniLM-L-6-v2` | 80 MB | 0.83 | 0.94 | 0.89 |
+| **`Xenova/ms-marco-MiniLM-L-12-v2`** (in use) | 120 MB | **0.94** | **1.00** | **0.97** |
+| `jinaai/jina-reranker-v1-turbo-en` | 150 MB | 0.39 | 0.61 | 0.46 |
+
+The MiniLM-L-12 model is a ninth of the size of the previous reranker and better on this set. The Jina model is worse than no reranker at all: a reranker has to be measured, not assumed to help. With 18 questions, one question moves Hit@1 by 0.06, so the gap between the top two rows is two questions.
 
 What this shows: when a question repeats the document's words, vector search alone is enough. When it is paraphrased, vector search loses the right page entirely for 3 of 18 questions, and the reranker brings all of them back into the model's context. The corpus is small (69 chunks) and 18 questions is a small sample, so read the hard-set numbers as a direction, not a precise figure.
 
@@ -141,7 +153,6 @@ What this shows: when a question repeats the document's words, vector search alo
 ### Run it yourself
 
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
 
 # Retrieval only: no LLM, no key, no Qdrant server
@@ -164,7 +175,7 @@ RAGAS uses the configured LLM as its judge, and each question costs several judg
 ## Running Tests
 
 ```bash
-# Unit and API tests. No PyTorch, no LLM key, no running Qdrant: about a second.
+# Unit and API tests. No models, no LLM key, no running Qdrant: about a second.
 pip install -r requirements-test.txt
 pytest tests/ -v
 
@@ -183,34 +194,39 @@ The API tests run the real FastAPI app against a real in-memory Qdrant and parse
 - non-PDFs, unreadable PDFs, oversized files and a missing ingest key are refused
 - an LLM outage is reported as `502` without leaking the provider's error
 - a rate-limited Groq call waits and retries
+- the document list shows each file once, and says when uploads are closed
 
-CI runs three jobs on every push:
+CI runs four jobs on every push:
 
 1. **Lint** with ruff.
 2. **Tests**: the unit and API tests above.
-3. **Evaluation gate**: the retrieval gate always runs, and fails the build if a hard question's page stops reaching the model or the reranker stops helping. The answer gate (refusals, answers, cited pages) runs on `main` when a `GROQ_API_KEY` or `ANTHROPIC_API_KEY` repository secret is set, and is skipped when neither is.
+3. **Evaluation gate**: the retrieval gate always runs, and fails the build if a hard question's page stops reaching the model or the reranker stops helping. The answer gate (refusals, answers, cited pages) runs on `main` when a `GROQ_API_KEY` or `ANTHROPIC_API_KEY` repository secret is set, and is skipped when neither is. It uses a different Groq model from the live demo: Groq's free limits are per model, so CI never uses up the demo's quota.
+4. **Container on free-tier limits**: builds the Docker image and runs it with 512 MB of memory, no swap and a tenth of a CPU, the limits of the free host the demo runs on. [`scripts/container_check.py`](scripts/container_check.py) then uses it like a visitor would (the page, the sample documents, a refused upload, questions and their cited pages), and the job reports peak memory and fails if the container was killed for running out of it.
 
 ## Behaviour worth knowing
 
 - **Re-uploading replaces.** Each chunk's id in Qdrant is derived from the file name and the chunk, not random, and a file's old chunks are removed before its new ones are written. Uploading a file again, edited or not, never leaves duplicates or stale pages behind.
 - **Endpoints do not block each other.** Embedding, reranking and the LLM call are blocking work that takes seconds. The endpoints are plain `def`, so FastAPI runs each request in a worker thread and the server keeps answering others.
 - **Limits.** PDFs over `MAX_UPLOAD_MB` (20 by default) are refused with `413`. If `INGEST_API_KEY` is set, `POST /ingest` requires it in an `X-API-Key` header. Set it on any public deployment; asking questions stays open.
-- **Heavy imports are lazy.** PyTorch is imported when the first document is embedded, not when the app starts.
+- **Heavy imports are lazy.** The model library is imported when the first document is embedded, not when the app starts, so the API tests run without it installed.
 
 ---
 
 ## Deployment
 
-The demo runs as one container on a free Hugging Face Space. FastAPI serves both the API and the web page, Qdrant runs embedded and in memory inside the same process, and the three sample PDFs are indexed at start-up. The only outside service is the LLM (Groq's free tier).
+The demo runs as one container on Render's free plan. FastAPI serves both the API and the web page, Qdrant runs embedded and in memory inside the same process, and the three sample PDFs are indexed at start-up. The only outside service is the LLM (Groq's free tier).
 
-```bash
-pip install huggingface_hub
-HF_TOKEN=hf_... GROQ_API_KEY=gsk_... python scripts/deploy_hf_space.py
-```
+To deploy your own copy: in the Render dashboard choose **New → Blueprint**, pick this repository, and paste a Groq key when asked. [`render.yaml`](render.yaml) sets everything else.
 
-The script creates the Space, sets its variables (`LLM_PROVIDER=groq`, `QDRANT_PATH=:memory:`, `SEED_SAMPLE_DOCS=true`) and secrets, uploads the code and prints the URL. The first build takes about 10 minutes because both models are baked into the image.
+The free plan has 512 MB of memory and a tenth of a CPU, which shaped three choices:
 
-On the public demo, uploads need the key the script prints (`X-API-Key` header), so visitors can ask questions but cannot add documents. The index lives in memory: a restart rebuilds it from the sample PDFs and drops anything uploaded since.
+- **ONNX Runtime instead of PyTorch.** The embedding model and the reranker run through [fastembed](https://github.com/qdrant/fastembed). The embedding vectors are the same (retrieval scores are identical either way) and the image has no PyTorch in it.
+- **No memory pool, small batches.** ONNX Runtime normally keeps the memory of its largest batch for reuse. That is turned off, and passages are embedded 8 at a time and reranked 4 at a time, so a 500-token batch never holds much memory at once.
+- **A small reranker, chosen by measurement.** See [Choosing the reranker](#choosing-the-reranker).
+
+CI runs the image under exactly those limits on every push (see [Running Tests](#running-tests)), so a change that no longer fits fails the build instead of the deployment.
+
+On the public demo, uploads need the generated `INGEST_API_KEY` (in an `X-API-Key` header), so visitors can ask questions but cannot add documents; the page says so in place of the upload box. The index lives in memory: a restart rebuilds it from the sample PDFs and drops anything uploaded since. The free plan also sleeps after 15 minutes without visitors, so the first request after that takes about a minute.
 
 For real use, run Qdrant as a server (`docker compose up`, or Qdrant Cloud through `QDRANT_URL` and `QDRANT_API_KEY`) so the index survives restarts and can be shared by more than one API process.
 
@@ -219,7 +235,7 @@ For real use, run Qdrant as a server (`docker compose up`, or Qdrant Cloud throu
 ## Design Decisions
 
 ### Two-stage retrieval: bi-encoder speed vs cross-encoder accuracy
-Dense vector search (bi-encoder) is fast but approximate — it ranks by semantic similarity in embedding space, not true relevance. The cross-encoder reranker (`BAAI/bge-reranker-base`) reads each `(query, chunk)` pair jointly, capturing fine-grained interaction. The two-stage approach, vector search for 20 candidates and then the reranker for the top 5, keeps the expensive model to 20 pairs per question. Whether it earns its cost is measured, not assumed: see the hard-question rows under [Evaluation](#evaluation).
+Dense vector search (bi-encoder) is fast but approximate — it ranks by semantic similarity in embedding space, not true relevance. The cross-encoder reranker (`ms-marco-MiniLM-L-12-v2`) reads each `(query, chunk)` pair jointly, capturing fine-grained interaction. The two-stage approach, vector search for 20 candidates and then the reranker for the top 5, keeps the expensive model to 20 pairs per question. Whether it earns its cost is measured, not assumed: see the hard-question rows under [Evaluation](#evaluation).
 
 ### RAG vs fine-tuning
 Fine-tuning bakes knowledge into weights, making it stale the moment documents change and providing no citation trail. RAG keeps knowledge in the vector store, so ingest a new PDF and it's immediately queryable with full provenance.
@@ -239,14 +255,14 @@ The system prompt instructs the LLM to answer **only from the provided context e
 
 ```
 app/
-├── ingestion/    # PDF parsing (PyMuPDF), chunking (tiktoken), embedding (BGE)
+├── ingestion/    # PDF parsing (PyMuPDF), chunking (tiktoken), embedding (BGE on ONNX)
 ├── query/        # Retriever, cross-encoder reranker, query pipeline
 ├── store/        # Qdrant client: server, cloud or embedded
 ├── llm/          # LLMClient interface; Anthropic, Groq and Ollama clients; factory
 ├── ui/           # Optional Streamlit frontend
 ├── models.py     # Pydantic request/response models
 ├── config.py     # All settings via environment variables
-└── main.py       # FastAPI app: /ingest, /query, /health, and the web page at /
+└── main.py       # FastAPI app: /ingest, /query, /documents, /health, and the web page at /
 
 eval/
 ├── golden_set.jsonl    # 53 questions: 27 standard, 18 hard, 8 unanswerable
@@ -259,7 +275,9 @@ eval/
 scripts/
 ├── create_sample_docs.py   # Generates the 3 sample PDFs
 ├── ingest_docs.py          # Indexes data/*.pdf without the API
-└── deploy_hf_space.py      # Deploys the demo to a Hugging Face Space
+└── container_check.py      # Uses a running container like a visitor (CI)
+
+render.yaml        # Render Blueprint for the public demo
 
 tests/
 ├── test_unit.py   # Chunker and parser

@@ -26,7 +26,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      # The light set: no PyTorch. The tests fake the embedding model and LLM.
+      # The light set: no models. The tests fake the embedding model and LLM.
       - name: Install test dependencies
         run: pip install -r requirements-test.txt
       - name: Run unit and API tests
@@ -39,7 +39,7 @@ jobs:
     env:
       # Embedded Qdrant inside the test process: no service container needed.
       QDRANT_PATH: ":memory:"
-      HF_HOME: ${{ github.workspace }}/.hf-cache
+      FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.model-cache
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -50,11 +50,8 @@ jobs:
       - name: Cache the embedding and reranker models
         uses: actions/cache@v4
         with:
-          path: .hf-cache
-          key: hf-models-bge-small-en-v1.5-bge-reranker-base
-
-      - name: Install PyTorch (CPU only, about 200 MB instead of 2 GB)
-        run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+          path: .model-cache
+          key: fastembed-bge-small-en-v1.5-ms-marco-MiniLM-L-12-v2
 
       - name: Install dependencies
         run: pip install -r requirements.txt
@@ -84,6 +81,57 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          # Groq's free limits are per model: CI uses a different one from
+          # the live demo, so a CI run never eats into the demo's quota.
+          GROQ_MODEL: openai/gpt-oss-20b
           LLM_PROVIDER: ${{ steps.llm.outputs.provider }}
           EVAL_SAMPLE_SIZE: "10"
         run: pytest eval -m eval -v --tb=short
+
+  container:
+    name: Container on free-tier limits
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the image
+        run: docker build -t docqa .
+
+      # The limits of the free host the demo runs on: 512 MB, 0.1 CPU.
+      # Swap is set equal to memory, so there is none to fall back on.
+      - name: Start it with 512 MB of memory and a tenth of a CPU
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          docker run -d --name docqa -p 8000:8000 \
+            --memory=512m --memory-swap=512m --cpus=0.1 \
+            -e LLM_PROVIDER=groq -e GROQ_MODEL=openai/gpt-oss-20b -e GROQ_API_KEY \
+            -e QDRANT_PATH=:memory: -e SEED_SAMPLE_DOCS=true -e INGEST_API_KEY=ci-only \
+            -e MODEL_THREADS=1 \
+            docqa
+          start=$(date +%s)
+          until curl -sf localhost:8000/health > /dev/null; do
+            if [ "$(docker inspect -f '{{.State.Running}}' docqa)" != "true" ]; then
+              echo "The container stopped."; docker logs docqa; exit 1
+            fi
+            if [ $(( $(date +%s) - start )) -gt 900 ]; then
+              echo "Not ready after 15 minutes."; docker logs docqa; exit 1
+            fi
+            sleep 5
+          done
+          echo "Ready after $(( $(date +%s) - start ))s, indexing included."
+
+      - name: Use it like a visitor
+        env:
+          HAS_LLM: ${{ secrets.GROQ_API_KEY != '' }}
+        run: python3 scripts/container_check.py
+
+      - name: Memory used
+        if: always()
+        run: |
+          docker inspect -f 'OOMKilled={{.State.OOMKilled}} Running={{.State.Running}}' docqa
+          echo "peak, page cache included: $(( $(docker exec docqa cat /sys/fs/cgroup/memory.peak) / 1048576 )) MB"
+          echo "now, process memory only:  $(( $(docker exec docqa awk '/^anon /{print $2}' /sys/fs/cgroup/memory.stat) / 1048576 )) MB"
+          docker logs docqa 2>&1 | tail -30
+          test "$(docker inspect -f '{{.State.OOMKilled}}' docqa)" = "false"

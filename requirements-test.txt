@@ -1,6 +1,6 @@
-# What the unit and API tests need. Deliberately leaves out
-# sentence-transformers (and so PyTorch) and the Anthropic SDK: the tests fake
-# the embedding model and the LLM, and the app imports both lazily.
+# What the unit and API tests need. Deliberately leaves out fastembed
+# (and so the models) and the Anthropic SDK: the tests fake the embedding
+# model and the LLM, and the app imports both lazily.
 # Install with: pip install -r requirements-test.txt
 fastapi>=0.111.0
 python-multipart>=0.0.9

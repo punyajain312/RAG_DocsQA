@@ -21,13 +21,20 @@ from app.ingestion.embedder import embed_texts
 from app.ingestion.parser import parse_pdf_bytes
 from app.llm.base import LLMClient
 from app.llm.factory import make_llm
-from app.models import HealthResponse, IngestResponse, QueryRequest, QueryResponse
+from app.models import (
+    DocumentsResponse,
+    HealthResponse,
+    IngestResponse,
+    QueryRequest,
+    QueryResponse,
+)
 from app.query.pipeline import run_query
 from app.store.qdrant_store import (
     client_from_settings,
     count_points,
     ensure_collection,
     is_healthy,
+    list_documents,
     upsert_chunks,
 )
 
@@ -110,6 +117,14 @@ def health():
         status="ok",
         qdrant="ok" if is_healthy(qdrant) else "unavailable",
         llm_provider=settings.llm_provider,
+    )
+
+
+@api.get("/documents", response_model=DocumentsResponse)
+def documents():
+    return DocumentsResponse(
+        documents=list_documents(_get_qdrant(), settings.qdrant_collection),
+        uploads_open=not settings.ingest_api_key,
     )
 
 

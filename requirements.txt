@@ -13,9 +13,8 @@ pymupdf>=1.24.0
 # Chunking
 tiktoken>=0.7.0
 
-# Embeddings & reranker
-# torch is installed separately in Dockerfile (architecture-aware)
-sentence-transformers>=3.0.0
+# Embeddings & reranker, on ONNX Runtime (no PyTorch)
+fastembed>=0.7.0
 
 # Vector DB
 qdrant-client>=1.9.0

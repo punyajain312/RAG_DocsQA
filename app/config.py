@@ -19,7 +19,7 @@ class Settings(BaseSettings):
 
     # Groq (free tier, key from console.groq.com)
     groq_api_key: str = ""
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "openai/gpt-oss-120b"
 
     # Ollama (fully local, no API key)
     ollama_base_url: str = "http://localhost:11434"
@@ -44,8 +44,16 @@ class Settings(BaseSettings):
     embedding_dim: int = 384
 
     # Reranker
-    reranker_model: str = "BAAI/bge-reranker-base"
+    reranker_model: str = "Xenova/ms-marco-MiniLM-L-12-v2"
     use_reranker: bool = True
+
+    # Model runtime (ONNX, through fastembed). On a small server, memory is
+    # the limit: each batch of 500-token passages holds its activations in
+    # memory at once, so small batches keep the peak low at little cost.
+    # model_threads 0 lets ONNX Runtime use every core.
+    model_threads: int = 0
+    embed_batch_size: int = 8
+    rerank_batch_size: int = 4
 
     # Retrieval
     retrieval_top_k: int = 20

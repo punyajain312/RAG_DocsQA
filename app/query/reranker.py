@@ -1,24 +1,30 @@
-"""Cross-encoder reranker: rescore (query, chunk) pairs and take top-N."""
+"""Cross-encoder reranker: rescore (query, chunk) pairs and take top-N.
+
+Runs on ONNX Runtime through fastembed, like the embedder.
+"""
 
 import logging
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # imported for type hints only; see get_reranker
-    from sentence_transformers import CrossEncoder
+    from fastembed.rerank.cross_encoder import TextCrossEncoder
 
 logger = logging.getLogger(__name__)
 
-_RERANKER: "CrossEncoder | None" = None
+_RERANKER: "TextCrossEncoder | None" = None
 _RERANKER_NAME: str = ""
 
 
-def get_reranker(model_name: str) -> "CrossEncoder":
+def get_reranker(model_name: str) -> "TextCrossEncoder":
     global _RERANKER, _RERANKER_NAME
     if _RERANKER is None or _RERANKER_NAME != model_name:
-        from sentence_transformers import CrossEncoder  # lazy: imports PyTorch
+        from fastembed.rerank.cross_encoder import TextCrossEncoder  # lazy, see embedder
+
+        from app.config import settings
+        from app.ingestion.embedder import runtime_options
 
         logger.info("Loading reranker model '%s'", model_name)
-        _RERANKER = CrossEncoder(model_name)
+        _RERANKER = TextCrossEncoder(model_name, **runtime_options(settings.model_threads))
         _RERANKER_NAME = model_name
     return _RERANKER
 
@@ -33,13 +39,13 @@ def rerank(
     if not chunks:
         return []
 
-    reranker = get_reranker(model_name)
-    pairs = [(query, chunk["text"]) for chunk in chunks]
-    scores = reranker.predict(pairs)
+    from app.config import settings
 
-    scored = sorted(
-        zip(scores, chunks), key=lambda x: x[0], reverse=True
-    )
+    reranker = get_reranker(model_name)
+    texts = [chunk["text"] for chunk in chunks]
+    scores = list(reranker.rerank(query, texts, batch_size=settings.rerank_batch_size))
+
+    scored = sorted(zip(scores, chunks), key=lambda x: x[0], reverse=True)
     top = [chunk for _, chunk in scored[:top_n]]
     logger.info(
         "Reranked %d chunks -> kept top %d (best score=%.3f)",

@@ -42,9 +42,6 @@ htmlcov/
 node_modules/
 package-lock.json
 
-# Docker
-*.dockerignore
-
 # Qdrant local storage (Docker volume — not part of source)
 qdrant_storage/
 

@@ -167,6 +167,26 @@ def search(
     return hits
 
 
+def list_documents(client: QdrantClient, collection_name: str) -> list[dict]:
+    """Every indexed file with its chunk count, sorted by name."""
+    counts: dict[str, int] = {}
+    offset = None
+    while True:
+        points, offset = client.scroll(
+            collection_name=collection_name,
+            limit=256,
+            offset=offset,
+            with_payload=["source_filename"],
+            with_vectors=False,
+        )
+        for point in points:
+            name = (point.payload or {}).get("source_filename", "")
+            counts[name] = counts.get(name, 0) + 1
+        if offset is None:
+            break
+    return [{"filename": name, "chunks": n} for name, n in sorted(counts.items())]
+
+
 def is_healthy(client: QdrantClient) -> bool:
     try:
         client.get_collections()

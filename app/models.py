@@ -29,6 +29,18 @@ class QueryResponse(BaseModel):
     reranked_count: int
 
 
+class DocumentInfo(BaseModel):
+    filename: str
+    chunks: int
+
+
+class DocumentsResponse(BaseModel):
+    documents: list[DocumentInfo]
+    # False when POST /ingest needs a key, as on a public demo. The web page
+    # uses it to hide the upload box instead of letting every upload fail.
+    uploads_open: bool
+
+
 class HealthResponse(BaseModel):
     status: str
     qdrant: str
