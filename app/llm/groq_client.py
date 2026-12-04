@@ -15,7 +15,7 @@ from .base import LLMClient
 logger = logging.getLogger(__name__)
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-MAX_ATTEMPTS = 4
+MAX_ATTEMPTS = 6
 MAX_WAIT_SECONDS = 30.0
 
 

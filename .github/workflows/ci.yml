@@ -91,7 +91,9 @@ jobs:
   container:
     name: Container on free-tier limits
     runs-on: ubuntu-latest
-    needs: unit-tests
+    # After the evaluation, not beside it: both use the same Groq model, and
+    # together they exceed its free limit of 8,000 tokens a minute.
+    needs: eval
     steps:
       - uses: actions/checkout@v4
 

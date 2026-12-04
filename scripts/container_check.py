@@ -73,7 +73,7 @@ for question, source, page_number in questions:
     status, body, seconds = call("POST", "/api/query", {"question": question})
     if HAS_LLM:
         cited = [(c["source"], c["page"]) for c in body.get("citations", [])] if status == 200 else []
-        check(status == 200 and (source, page_number) in cited, f"{question!r} cites {source} p{page_number} ({seconds:.1f}s)")
+        check(status == 200 and (source, page_number) in cited, f"{question!r} cites {source} p{page_number} ({status}, {seconds:.1f}s)")
         if status == 200:
             print("     answer:", body["answer"][:160].replace("\n", " "))
     else:
@@ -83,7 +83,10 @@ for question, source, page_number in questions:
 
 if HAS_LLM:
     status, body, seconds = call("POST", "/api/query", {"question": "What is the capital of France?"})
-    check(status == 200 and body.get("citations") == [], f"an unrelated question is refused without sources ({seconds:.1f}s)")
+    ok = status == 200 and body.get("citations") == []
+    check(ok, f"an unrelated question is refused without sources ({status}, {seconds:.1f}s)")
+    if not ok:
+        print("     response:", str(body)[:300])
 
 print()
 print(f"{len(failures)} check(s) failed" if failures else "all checks passed")
