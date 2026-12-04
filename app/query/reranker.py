@@ -14,6 +14,32 @@ logger = logging.getLogger(__name__)
 _RERANKER: "TextCrossEncoder | None" = None
 _RERANKER_NAME: str = ""
 
+# 8-bit copies of rerankers that fastembed only lists at full precision:
+# the same repository, a quarter of the size. On a 512 MB server the full
+# precision MiniLM-L-12 does not fit next to everything else.
+# name -> (Hugging Face repository, file in it, size in GB)
+QUANTIZED_RERANKERS = {
+    "Xenova/ms-marco-MiniLM-L-12-v2-int8": (
+        "Xenova/ms-marco-MiniLM-L-12-v2",
+        "onnx/model_quantized.onnx",
+        0.034,
+    ),
+}
+
+
+def _register_quantized(model_name: str) -> None:
+    from fastembed.common.model_description import ModelSource
+    from fastembed.rerank.cross_encoder import TextCrossEncoder
+
+    if model_name not in QUANTIZED_RERANKERS:
+        return
+    if any(m["model"] == model_name for m in TextCrossEncoder.list_supported_models()):
+        return
+    repo, model_file, size = QUANTIZED_RERANKERS[model_name]
+    TextCrossEncoder.add_custom_model(
+        model_name, sources=ModelSource(hf=repo), model_file=model_file, size_in_gb=size
+    )
+
 
 def get_reranker(model_name: str) -> "TextCrossEncoder":
     global _RERANKER, _RERANKER_NAME
@@ -23,6 +49,7 @@ def get_reranker(model_name: str) -> "TextCrossEncoder":
         from app.config import settings
         from app.ingestion.embedder import runtime_options
 
+        _register_quantized(model_name)
         logger.info("Loading reranker model '%s'", model_name)
         _RERANKER = TextCrossEncoder(model_name, **runtime_options(settings.model_threads))
         _RERANKER_NAME = model_name

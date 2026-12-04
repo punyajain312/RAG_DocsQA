@@ -95,6 +95,13 @@ def _seed_sample_docs() -> None:
 async def lifespan(app: FastAPI):
     qdrant = _get_qdrant()
     ensure_collection(qdrant, settings.qdrant_collection, settings.embedding_dim)
+    if settings.preload_models:
+        from app.ingestion.embedder import get_model
+        from app.query.reranker import get_reranker
+
+        get_model(settings.embedding_model)
+        if settings.use_reranker:
+            get_reranker(settings.reranker_model)
     if settings.seed_sample_docs:
         _seed_sample_docs()
     logger.info("Service started | provider=%s reranker=%s", settings.llm_provider, settings.use_reranker)

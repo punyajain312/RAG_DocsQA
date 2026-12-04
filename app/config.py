@@ -44,7 +44,7 @@ class Settings(BaseSettings):
     embedding_dim: int = 384
 
     # Reranker
-    reranker_model: str = "Xenova/ms-marco-MiniLM-L-12-v2"
+    reranker_model: str = "Xenova/ms-marco-MiniLM-L-12-v2-int8"
     use_reranker: bool = True
 
     # Model runtime (ONNX, through fastembed). On a small server, memory is
@@ -52,6 +52,11 @@ class Settings(BaseSettings):
     # memory at once, so small batches keep the peak low at little cost.
     # model_threads 0 lets ONNX Runtime use every core.
     model_threads: int = 0
+    # Load both models at start-up instead of on first use: the first
+    # question is faster, and a server without the memory for them fails
+    # its deployment instead of a visitor's question. The Docker image
+    # turns this on; tests leave it off.
+    preload_models: bool = False
     embed_batch_size: int = 8
     rerank_batch_size: int = 4
 

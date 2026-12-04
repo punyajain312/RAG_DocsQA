@@ -14,7 +14,7 @@ Upload PDFs, ask questions in plain English, and get answers that are drawn only
 | Step | Detail |
 |---|---|
 | Upload a PDF | Text is extracted, split into 500-token chunks, embedded with `BAAI/bge-small-en-v1.5` and stored in Qdrant |
-| Ask a question | Question is embedded → top-20 chunks retrieved → reranked by the cross-encoder `ms-marco-MiniLM-L-12-v2` → top-5 sent to the LLM |
+| Ask a question | Question is embedded → top-20 chunks retrieved → reranked by the cross-encoder `ms-marco-MiniLM-L-12-v2` (8-bit) → top-5 sent to the LLM |
 | Get an answer | The LLM (Groq, Claude or a local Ollama model) answers **only from the retrieved context**; if the answer isn't in the docs it says so |
 | Citations | Every response includes filename, page number, and text snippet for each source used |
 
@@ -136,10 +136,11 @@ The reranker is the largest model in the server, so it decides whether the demo 
 |---|---|---|---|---|
 | `BAAI/bge-reranker-base` (the previous one) | 1.1 GB | 0.83 | 1.00 | 0.90 |
 | `Xenova/ms-marco-MiniLM-L-6-v2` | 80 MB | 0.83 | 0.94 | 0.89 |
-| **`Xenova/ms-marco-MiniLM-L-12-v2`** (in use) | 120 MB | **0.94** | **1.00** | **0.97** |
+| `Xenova/ms-marco-MiniLM-L-12-v2` | 134 MB | 0.94 | 1.00 | 0.97 |
+| **the same, 8-bit** (in use) | 34 MB | **0.94** | **1.00** | **0.97** |
 | `jinaai/jina-reranker-v1-turbo-en` | 150 MB | 0.39 | 0.61 | 0.46 |
 
-The MiniLM-L-12 model is a ninth of the size of the previous reranker and better on this set. The Jina model is worse than no reranker at all: a reranker has to be measured, not assumed to help. With 18 questions, one question moves Hit@1 by 0.06, so the gap between the top two rows is two questions.
+The MiniLM-L-12 model is better than the previous reranker on this set, and its 8-bit copy scores the same at a quarter of the size: the full-precision one, loaded next to everything else, took the container past 512 MB (CI caught it). In use it is a thirtieth of the size of the previous reranker. The Jina model is worse than no reranker at all: a reranker has to be measured, not assumed to help. With 18 questions, one question moves Hit@1 by 0.06, so the gap between the top two rows is two questions.
 
 What this shows: when a question repeats the document's words, vector search alone is enough. When it is paraphrased, vector search loses the right page entirely for 3 of 18 questions, and the reranker brings all of them back into the model's context. The corpus is small (69 chunks) and 18 questions is a small sample, so read the hard-set numbers as a direction, not a precise figure.
 

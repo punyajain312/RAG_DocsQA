@@ -7,7 +7,7 @@ Reproduce with `python -m eval.run_eval` (see the README).
 
 Does the page that holds the answer reach the model? No LLM is involved,
 so these numbers are exact and the same on every run.
-Embeddings: `BAAI/bge-small-en-v1.5`. Reranker: `Xenova/ms-marco-MiniLM-L-12-v2`.
+Embeddings: `BAAI/bge-small-en-v1.5`. Reranker: `Xenova/ms-marco-MiniLM-L-12-v2-int8` (8-bit; the full-precision model scores the same).
 
 | Questions | Retrieval | Hit@1 | Hit@5 | MRR |
 |---|---|---|---|---|
