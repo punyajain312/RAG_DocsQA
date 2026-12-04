@@ -228,7 +228,13 @@ The free plan has 512 MB of memory and a tenth of a CPU, which shaped three choi
 - **No memory pool, small batches.** ONNX Runtime normally keeps the memory of its largest batch for reuse. That is turned off, and passages are embedded 8 at a time and reranked 4 at a time, so a 500-token batch never holds much memory at once.
 - **A small reranker, chosen by measurement.** See [Choosing the reranker](#choosing-the-reranker).
 
-CI runs the image under exactly those limits on every push (see [Running Tests](#running-tests)), so a change that no longer fits fails the build instead of the deployment.
+CI runs the image under exactly those limits on every push (see [Running Tests](#running-tests)), so a change that no longer fits fails the build instead of the deployment. It already caught one: with the full-precision reranker, the first question took the container past 512 MB and it was killed. Measured there with the current setup:
+
+| | |
+|---|---|
+| Peak memory, every model loaded and questions answered | 382 MB of 512 MB |
+| Start-up, models loaded and sample PDFs indexed | about 1.5 minutes |
+| One question, retrieval and reranking on 0.1 CPU | 8 to 12 seconds, plus about 1 second for Groq |
 
 On the public demo, uploads need the generated `INGEST_API_KEY` (in an `X-API-Key` header), so visitors can ask questions but cannot add documents; the page says so in place of the upload box. The index lives in memory: a restart rebuilds it from the sample PDFs and drops anything uploaded since. The free plan also sleeps after 15 minutes without visitors, so the first request after that takes about a minute.
 
