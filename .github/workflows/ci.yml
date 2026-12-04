@@ -19,69 +19,71 @@ jobs:
       - run: ruff check app/ eval/ tests/ scripts/
 
   unit-tests:
-    name: Unit Tests
+    name: Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-      - name: Run unit tests
+      # The light set: no PyTorch. The tests fake the embedding model and LLM.
+      - name: Install test dependencies
+        run: pip install -r requirements-test.txt
+      - name: Run unit and API tests
         run: pytest tests/ -v --tb=short
 
   eval:
-    name: Eval Suite
+    name: Evaluation gate
     runs-on: ubuntu-latest
     needs: unit-tests
-    # Only runs on main/PR when an LLM key is configured as a repo secret
-    if: |
-      (github.ref == 'refs/heads/main' || github.event_name == 'pull_request') &&
-      (secrets.ANTHROPIC_API_KEY != '' || secrets.GROQ_API_KEY != '')
-    services:
-      qdrant:
-        image: qdrant/qdrant:v1.9.2
-        ports:
-          - 6333:6333
+    env:
+      # Embedded Qdrant inside the test process: no service container needed.
+      QDRANT_PATH: ":memory:"
+      HF_HOME: ${{ github.workspace }}/.hf-cache
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
 
-      - name: Install PyTorch (CPU-only, ~200 MB vs 2 GB CUDA default)
+      - name: Cache the embedding and reranker models
+        uses: actions/cache@v4
+        with:
+          path: .hf-cache
+          key: hf-models-bge-small-en-v1.5-bge-reranker-base
+
+      - name: Install PyTorch (CPU only, about 200 MB instead of 2 GB)
         run: pip install torch --index-url https://download.pytorch.org/whl/cpu
 
       - name: Install dependencies
-        run: pip install -r requirements-eval.txt
+        run: pip install -r requirements.txt
 
-      - name: Wait for Qdrant
-        run: |
-          for i in $(seq 1 30); do
-            if curl -sf http://localhost:6333/healthz; then
-              echo "Qdrant is ready"
-              exit 0
-            fi
-            echo "Waiting... ($i/30)"
-            sleep 2
-          done
-          echo "Qdrant did not become ready"
-          exit 1
+      # No LLM and no key: runs on every push.
+      - name: Retrieval gate
+        run: pytest eval -m retrieval -v --tb=short
 
-      - name: Generate sample documents
-        run: python scripts/create_sample_docs.py
-
-      - name: Ingest sample documents into Qdrant
-        env:
-          QDRANT_HOST: localhost
-        run: python scripts/ingest_docs.py
-
-      - name: Run eval suite
+      # Secrets cannot be read in a job-level `if:`, so the check is a step.
+      # Without a key the answer gate is skipped and the job still passes.
+      - name: Check for an LLM key
+        id: llm
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          LLM_PROVIDER: ${{ secrets.GROQ_API_KEY != '' && 'groq' || 'anthropic' }}
-          QDRANT_HOST: localhost
+        run: |
+          if [ -n "$GROQ_API_KEY" ]; then
+            echo "provider=groq" >> "$GITHUB_OUTPUT"
+          elif [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "provider=anthropic" >> "$GITHUB_OUTPUT"
+          else
+            echo "No LLM key is set as a repository secret; skipping the answer gate."
+          fi
+
+      - name: Answer gate
+        if: steps.llm.outputs.provider != '' && (github.ref == 'refs/heads/main' || github.event_name == 'pull_request')
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          LLM_PROVIDER: ${{ steps.llm.outputs.provider }}
           EVAL_SAMPLE_SIZE: "10"
-        run: pytest eval/test_eval.py -v -m eval --tb=short
+        run: pytest eval -m eval -v --tb=short
