@@ -25,6 +25,10 @@ RUN python -c "from app.config import settings; from app.ingestion.embedder impo
  && python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')" \
  && chmod -R a+rwX /opt/models /opt/tiktoken
 
+# Embed the sample PDFs now, with the build machine's CPU, so a start-up on
+# a small host loads their vectors instead of computing them again.
+RUN python scripts/save_sample_vectors.py
+
 # The models are already present, so never contact the Hub at run time.
 ENV HF_HUB_OFFLINE=1
 

@@ -363,17 +363,29 @@ function renderExamples(){
 async function loadDocs(){
   try{
     const r = await fetch('/api/documents');
-    if(!r.ok) return;
+    if(!r.ok) throw new Error();
     const d = await r.json();
-    S.docs = d.documents.map(x => ({ name: x.filename, chunks: x.chunks }));
-    renderDocs();
-    renderExamples();
-    if(!d.uploads_open){
+    if(!d.uploads_open && $('dz')){
       $('upload-section').innerHTML = `
         <h2 class="lib-title">Your own PDFs</h2>
         <p class="upload-note">Uploading is turned off on this public demo, so it only answers from the documents above. <a href="https://github.com/punyajain312/RAG_DocsQA#quickstart-local-docker" target="_blank" rel="noreferrer">Run it yourself</a> to ask about your own files.</p>`;
     }
-  } catch { /* the health check reports an unreachable server */ }
+    // Just after the server wakes, the documents are still being loaded.
+    if(!d.ready){
+      $('intro-title').textContent = 'Getting the documents ready';
+      $('doc-empty').textContent = 'Loading. This takes a few seconds after the demo has been asleep.';
+      $('doc-empty').hidden = false;
+      setTimeout(loadDocs, 2000);
+      return;
+    }
+    $('doc-empty').textContent = 'No documents yet. Add a PDF to start.';
+    S.docs = d.documents.map(x => ({ name: x.filename, chunks: x.chunks }));
+    renderDocs();
+    renderExamples();
+    checkHealth();
+  } catch {
+    setTimeout(loadDocs, 5000); // the server may still be starting
+  }
 }
 
 // ------------------------------------------------------------------- health
@@ -384,9 +396,16 @@ async function checkHealth(){
     if(!r.ok) throw new Error();
     const d = await r.json();
     const llm = PROVIDERS[d.llm_provider] || d.llm_provider;
-    box.className = 'status ok';
-    text.textContent = d.qdrant === 'ok' ? `Connected, answers by ${llm}` : 'Connected, but the search index is down';
-    if(d.qdrant !== 'ok') box.className = 'status down';
+    if(d.qdrant !== 'ok'){
+      box.className = 'status down';
+      text.textContent = 'Connected, but the search index is down';
+    } else if(!d.ready){
+      box.className = 'status';
+      text.textContent = 'Starting up';
+    } else {
+      box.className = 'status ok';
+      text.textContent = `Connected, answers by ${llm}`;
+    }
   } catch {
     box.className = 'status down';
     text.textContent = 'Can’t reach the server';

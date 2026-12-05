@@ -51,3 +51,6 @@ qdrant_local/
 # OS
 .DS_Store
 Thumbs.db
+
+# Saved vectors of the sample PDFs, made at image build time
+data/.vectors/

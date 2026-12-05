@@ -8,6 +8,8 @@ so text that shares words with the question still ranks highest.
 import hashlib
 import math
 import re
+import threading
+import time
 
 import httpx
 import pymupdf
@@ -210,7 +212,8 @@ def test_ingest_key_is_enforced_when_configured(client, monkeypatch):
 
 
 def test_documents_lists_each_file_once_with_its_chunk_count(client):
-    assert client.get("/documents").json() == {"documents": [], "uploads_open": True}
+    assert main._ready.wait(5)
+    assert client.get("/documents").json() == {"documents": [], "uploads_open": True, "ready": True}
     ingest(client, "handbook.pdf", HANDBOOK)
     ingest(client, "handbook.pdf", HANDBOOK)  # the same file again
     ingest(client, "travel.pdf", make_pdf("Economy class is booked for flights under six hours."))
@@ -250,6 +253,40 @@ def test_sample_docs_are_seeded_once_into_an_empty_collection(client, monkeypatc
     # A second start-up must not index them again.
     main._seed_sample_docs()
     assert point_count() == 3
+
+
+def test_saved_vectors_are_used_instead_of_embedding_again(client, monkeypatch, tmp_path):
+    (tmp_path / "a.pdf").write_bytes(HANDBOOK)
+    monkeypatch.setattr(main, "SAMPLE_DOCS_DIR", tmp_path)
+    assert main.save_sample_vectors() == 1
+
+    def no_embedding(texts, model):
+        raise AssertionError("the saved vectors should have been used")
+
+    monkeypatch.setattr(main, "embed_texts", no_embedding)
+    main._seed_sample_docs()
+    assert point_count() == 2
+
+
+def test_saved_vectors_from_other_settings_are_not_used(client, monkeypatch, tmp_path):
+    (tmp_path / "a.pdf").write_bytes(HANDBOOK)
+    monkeypatch.setattr(main, "SAMPLE_DOCS_DIR", tmp_path)
+    main.save_sample_vectors()
+    monkeypatch.setattr(settings, "chunk_tokens", settings.chunk_tokens + 100)
+    embedded = []
+    monkeypatch.setattr(main, "embed_texts", lambda texts, model: embedded.append(len(texts)) or [fake_vector(t) for t in texts])
+    main._seed_sample_docs()
+    assert embedded  # stale vectors were ignored and the PDF embedded again
+
+
+def test_questions_wait_for_the_warm_up(client, llm):
+    ingest(client, "handbook.pdf", HANDBOOK)
+    main._ready.clear()
+    threading.Timer(0.3, main._ready.set).start()
+    started = time.monotonic()
+    assert client.post("/query", json={"question": "leave?"}).status_code == 200
+    assert time.monotonic() - started >= 0.25
+    assert client.get("/health").json()["ready"] is True
 
 
 def test_embedded_qdrant_is_used_when_a_path_is_set(monkeypatch):

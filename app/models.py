@@ -43,12 +43,16 @@ class DocumentsResponse(BaseModel):
     # False when POST /ingest needs a key, as on a public demo. The web page
     # uses it to hide the upload box instead of letting every upload fail.
     uploads_open: bool
+    # False for the first moments after a start, while the documents load.
+    ready: bool
 
 
 class HealthResponse(BaseModel):
     status: str
     qdrant: str
     llm_provider: str
+    # False while the models and sample documents are still loading.
+    ready: bool
 
 
 class ChunkMetadata(BaseModel):

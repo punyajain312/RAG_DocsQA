@@ -7,7 +7,9 @@ can serve both the page and the API without a proxy in front of it.
 
 import hashlib
 import hmac
+import json
 import logging
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -63,8 +65,14 @@ SAMPLE_DOCS_DIR = ROOT / "data"
 WEB_PAGE = ROOT / "frontend" / "index.html"
 
 
-def _index_pdf(content: bytes, filename: str) -> tuple[str, int]:
-    """Parse, chunk, embed and store one PDF. Returns (document id, chunks).
+def _document_id(content: bytes) -> str:
+    # The hash of the file's bytes: the same file always gets the same id,
+    # and an edited file gets a new one.
+    return hashlib.sha256(content).hexdigest()[:16]
+
+
+def _chunks_and_vectors(content: bytes, filename: str) -> tuple[list[dict], list[list[float]]]:
+    """Parse, chunk and embed one PDF.
 
     Raises ValueError when the bytes are not a PDF with readable text.
     """
@@ -72,13 +80,45 @@ def _index_pdf(content: bytes, filename: str) -> tuple[str, int]:
     chunks = chunk_pages(pages, settings.chunk_tokens, settings.chunk_overlap)
     if not chunks:
         raise ValueError("No text could be extracted from the PDF")
-    vectors = embed_texts([c["text"] for c in chunks], settings.embedding_model)
+    return chunks, embed_texts([c["text"] for c in chunks], settings.embedding_model)
 
-    # The id is the hash of the file's bytes: the same file always gets the
-    # same id, and an edited file gets a new one.
-    document_id = hashlib.sha256(content).hexdigest()[:16]
+
+def _index_pdf(content: bytes, filename: str) -> tuple[str, int]:
+    """Parse, chunk, embed and store one PDF. Returns (document id, chunks)."""
+    chunks, vectors = _chunks_and_vectors(content, filename)
+    document_id = _document_id(content)
     count = upsert_chunks(_get_qdrant(), settings.qdrant_collection, chunks, vectors, document_id)
     return document_id, count
+
+
+# Vectors of the sample PDFs, saved when the Docker image is built
+# (scripts/save_sample_vectors.py). On a 0.1 CPU host, embedding every page
+# again at each start-up was most of the wait after the demo had slept;
+# loading the saved vectors takes about a second.
+def _saved_vectors_path(document_id: str) -> Path:
+    return SAMPLE_DOCS_DIR / ".vectors" / f"{document_id}.json"
+
+
+def _index_settings() -> dict:
+    """What the saved vectors depend on: change any of it and they are stale."""
+    return {
+        "embedding_model": settings.embedding_model,
+        "chunk_tokens": settings.chunk_tokens,
+        "chunk_overlap": settings.chunk_overlap,
+    }
+
+
+def save_sample_vectors() -> int:
+    """Embed the sample PDFs and save the result. Returns the files saved."""
+    saved = 0
+    for pdf in sorted(SAMPLE_DOCS_DIR.glob("*.pdf")):
+        content = pdf.read_bytes()
+        chunks, vectors = _chunks_and_vectors(content, pdf.name)
+        path = _saved_vectors_path(_document_id(content))
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"settings": _index_settings(), "chunks": chunks, "vectors": vectors}))
+        saved += 1
+    return saved
 
 
 def _seed_sample_docs() -> None:
@@ -87,23 +127,53 @@ def _seed_sample_docs() -> None:
     if count_points(qdrant, settings.qdrant_collection) > 0:
         return
     for pdf in sorted(SAMPLE_DOCS_DIR.glob("*.pdf")):
-        _, count = _index_pdf(pdf.read_bytes(), pdf.name)
-        logger.info("Seeded '%s' -> %d chunks", pdf.name, count)
+        content = pdf.read_bytes()
+        document_id = _document_id(content)
+        path = _saved_vectors_path(document_id)
+        saved = json.loads(path.read_text()) if path.is_file() else None
+        if saved and saved.get("settings") == _index_settings():
+            count = upsert_chunks(
+                qdrant, settings.qdrant_collection, saved["chunks"], saved["vectors"], document_id
+            )
+            how = "saved vectors"
+        else:
+            _, count = _index_pdf(content, pdf.name)
+            how = "embedded now"
+        logger.info("Seeded '%s' -> %d chunks (%s)", pdf.name, count, how)
+
+
+# Set once the models are loaded and the sample documents indexed. That work
+# runs in the background, so the server answers as soon as it starts: a host
+# waking it from sleep shows the page right away instead of a holding screen,
+# and the page says it is getting ready. Questions wait for this.
+_ready = threading.Event()
+
+
+def _warm_up() -> None:
+    try:
+        if settings.preload_models:
+            from app.ingestion.embedder import get_model
+            from app.query.reranker import get_reranker
+
+            get_model(settings.embedding_model)
+            if settings.use_reranker:
+                get_reranker(settings.reranker_model)
+        if settings.seed_sample_docs:
+            _seed_sample_docs()
+        logger.info("Ready to answer questions")
+    except Exception:
+        # Questions still work: they load what they need on first use.
+        logger.exception("Warm-up failed")
+    finally:
+        _ready.set()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     qdrant = _get_qdrant()
     ensure_collection(qdrant, settings.qdrant_collection, settings.embedding_dim)
-    if settings.preload_models:
-        from app.ingestion.embedder import get_model
-        from app.query.reranker import get_reranker
-
-        get_model(settings.embedding_model)
-        if settings.use_reranker:
-            get_reranker(settings.reranker_model)
-    if settings.seed_sample_docs:
-        _seed_sample_docs()
+    _ready.clear()
+    threading.Thread(target=_warm_up, name="warm-up", daemon=True).start()
     logger.info("Service started | provider=%s reranker=%s", settings.llm_provider, settings.use_reranker)
     yield
 
@@ -124,6 +194,7 @@ def health():
         status="ok",
         qdrant="ok" if is_healthy(qdrant) else "unavailable",
         llm_provider=settings.llm_provider,
+        ready=_ready.is_set(),
     )
 
 
@@ -132,6 +203,7 @@ def documents():
     return DocumentsResponse(
         documents=list_documents(_get_qdrant(), settings.qdrant_collection),
         uploads_open=not settings.ingest_api_key,
+        ready=_ready.is_set(),
     )
 
 
@@ -163,6 +235,10 @@ def ingest(file: UploadFile = File(...), x_api_key: str | None = Header(default=
 
 @api.post("/query", response_model=QueryResponse)
 def query(req: QueryRequest):
+    # Just after a start, the sample documents may still be loading: wait
+    # for them rather than answer from an empty index.
+    if not _ready.wait(timeout=180):
+        raise HTTPException(status_code=503, detail="Still starting up. Try again in a minute.")
     try:
         return run_query(req.question, _get_llm(), top_k=req.top_k)
     except RuntimeError as exc:

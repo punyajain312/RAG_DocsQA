@@ -121,16 +121,22 @@ jobs:
             -e MODEL_THREADS=1 \
             docqa
           start=$(date +%s)
-          until curl -sf localhost:8000/health > /dev/null; do
-            if [ "$(docker inspect -f '{{.State.Running}}' docqa)" != "true" ]; then
-              echo "The container stopped."; docker logs docqa; exit 1
-            fi
-            if [ $(( $(date +%s) - start )) -gt 900 ]; then
-              echo "Not ready after 15 minutes."; docker logs docqa; exit 1
-            fi
-            sleep 5
-          done
-          echo "Ready after $(( $(date +%s) - start ))s, indexing included."
+          wait_for() {
+            until curl -sf localhost:8000/health | grep -q "$1"; do
+              if [ "$(docker inspect -f '{{.State.Running}}' docqa)" != "true" ]; then
+                echo "The container stopped."; docker logs docqa; exit 1
+              fi
+              if [ $(( $(date +%s) - start )) -gt 900 ]; then
+                echo "Not ready after 15 minutes."; docker logs docqa; exit 1
+              fi
+              sleep 1
+            done
+          }
+          # The server answers (and can show the page) before its warm-up ends.
+          wait_for '"status":"ok"'
+          echo "Answering after $(( $(date +%s) - start ))s."
+          wait_for '"ready":true'
+          echo "Ready after $(( $(date +%s) - start ))s: models loaded, sample documents indexed."
 
       - name: Use it like a visitor
         env:
