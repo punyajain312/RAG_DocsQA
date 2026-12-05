@@ -235,11 +235,12 @@ CI runs the image under exactly those limits on every push (see [Running Tests](
 
 | | |
 |---|---|
-| Peak memory, every model loaded and questions answered | 382 MB of 512 MB |
-| Start-up, models loaded and sample PDFs indexed | about 1.5 minutes |
+| Peak memory, every model loaded and questions answered | 340 MB of 512 MB |
+| From start to answering requests (the page can be shown) | 15 seconds |
+| From start to ready: models loaded, sample PDFs indexed | 18 seconds |
 | One question, retrieval and reranking on 0.1 CPU | 8 to 12 seconds, plus about 1 second for Groq |
 
-On the public demo, uploads need the generated `INGEST_API_KEY` (in an `X-API-Key` header), so visitors can ask questions but cannot add documents; the page says so in place of the upload box. The index lives in memory: a restart rebuilds it from the sample PDFs and drops anything uploaded since. The free plan also sleeps after 15 minutes without visitors, so the first request after that takes about a minute.
+On the public demo, uploads need the generated `INGEST_API_KEY` (in an `X-API-Key` header), so visitors can ask questions but cannot add documents; the page says so in place of the upload box. The index lives in memory: a restart rebuilds it from the sample PDFs and drops anything uploaded since. The free plan also sleeps after 15 minutes without visitors. Waking used to take about a minute and a half, nearly all of it the server embedding every sample page again on a tenth of a CPU before it opened its port. Now the sample PDFs are embedded once when the image is built (`scripts/save_sample_vectors.py`) and start-up loads the saved vectors; the models and documents load in the background, so the server answers at once, the page says it is getting ready, and questions asked in that window wait for it. What remains is Render's own time to start the container.
 
 For real use, run Qdrant as a server (`docker compose up`, or Qdrant Cloud through `QDRANT_URL` and `QDRANT_API_KEY`) so the index survives restarts and can be shared by more than one API process.
 
