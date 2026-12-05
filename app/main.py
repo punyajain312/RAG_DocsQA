@@ -30,7 +30,7 @@ from app.models import (
     QueryRequest,
     QueryResponse,
 )
-from app.query.pipeline import run_query
+from app.query.pipeline import remember_retrieval, retrieve_chunks, run_query
 from app.store.qdrant_store import (
     client_from_settings,
     count_points,
@@ -99,6 +99,58 @@ def _saved_vectors_path(document_id: str) -> Path:
     return SAMPLE_DOCS_DIR / ".vectors" / f"{document_id}.json"
 
 
+# Offered on the page when the sample documents are loaded. Their search
+# results are saved at build time too, so a click on one only waits for the
+# LLM, not for seconds of reranking on a small CPU.
+EXAMPLE_QUESTIONS = [
+    "How many days a week can I work from home?",
+    "Who signs off on buying a $60,000 machine?",
+    "How often do I have to change my password?",
+    "What is the capital of France?",
+]
+
+
+def _saved_examples_path() -> Path:
+    return SAMPLE_DOCS_DIR / ".vectors" / "examples.json"
+
+
+def _retrieval_settings() -> dict:
+    """What a saved search result depends on, beyond the indexed content."""
+    return {
+        **_index_settings(),
+        "retrieval_top_k": settings.retrieval_top_k,
+        "rerank_top_n": settings.rerank_top_n,
+        "use_reranker": settings.use_reranker,
+        "reranker_model": settings.reranker_model if settings.use_reranker else "",
+    }
+
+
+def save_example_retrievals() -> int:
+    """Run the example questions against the indexed sample documents and
+    save the results. Call after _seed_sample_docs. Returns how many."""
+    results = {}
+    for question in EXAMPLE_QUESTIONS:
+        chunks, retrieved = retrieve_chunks(question)
+        results[question] = {"chunks": chunks, "retrieved_count": retrieved}
+    path = _saved_examples_path()
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"settings": _retrieval_settings(), "results": results}))
+    return len(results)
+
+
+def _load_example_retrievals() -> None:
+    path = _saved_examples_path()
+    if not path.is_file():
+        return
+    saved = json.loads(path.read_text())
+    if saved.get("settings") != _retrieval_settings():
+        logger.info("Saved example searches are for other settings; not used")
+        return
+    for question, result in saved["results"].items():
+        remember_retrieval(question, result["chunks"], result["retrieved_count"])
+    logger.info("Loaded saved searches for %d example questions", len(saved["results"]))
+
+
 def _index_settings() -> dict:
     """What the saved vectors depend on: change any of it and they are stale."""
     return {
@@ -140,6 +192,8 @@ def _seed_sample_docs() -> None:
             _, count = _index_pdf(content, pdf.name)
             how = "embedded now"
         logger.info("Seeded '%s' -> %d chunks (%s)", pdf.name, count, how)
+    # Only valid for exactly the sample documents, so loaded right after them.
+    _load_example_retrievals()
 
 
 # Set once the models are loaded and the sample documents indexed. That work
@@ -200,10 +254,14 @@ def health():
 
 @api.get("/documents", response_model=DocumentsResponse)
 def documents():
+    docs = list_documents(_get_qdrant(), settings.qdrant_collection)
+    samples = {p.name for p in SAMPLE_DOCS_DIR.glob("*.pdf")}
+    loaded = {d["filename"] for d in docs}
     return DocumentsResponse(
-        documents=list_documents(_get_qdrant(), settings.qdrant_collection),
+        documents=docs,
         uploads_open=not settings.ingest_api_key,
         ready=_ready.is_set(),
+        examples=EXAMPLE_QUESTIONS if samples and samples <= loaded else [],
     )
 
 

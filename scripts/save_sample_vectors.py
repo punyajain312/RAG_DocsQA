@@ -1,21 +1,31 @@
-"""Embed the sample PDFs in data/ once and save the vectors next to them.
+"""Embed the sample PDFs in data/ once and save the vectors next to them,
+along with the search results for the example questions.
 
 The Docker image runs this at build time, where CPU is plentiful, so the
-server loads the saved vectors at start-up instead of embedding every page
-again on a small host. Stale files (other model or chunk settings) are
-ignored at start-up, so running it is always optional.
+server loads the saved work at start-up instead of embedding every page, and
+reranking for each example, again on a small host. Anything saved under other
+model or retrieval settings is ignored at start-up, so running it is always
+optional.
 
 Usage:
     python scripts/save_sample_vectors.py
 """
 
+import os
 import sys
 from pathlib import Path
 
+# The example searches run against a throwaway in-memory index.
+os.environ["QDRANT_PATH"] = ":memory:"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.main import SAMPLE_DOCS_DIR, save_sample_vectors  # noqa: E402
+from app import main  # noqa: E402
+from app.config import settings  # noqa: E402
+from app.store.qdrant_store import client_from_settings, ensure_collection  # noqa: E402
 
 if __name__ == "__main__":
-    count = save_sample_vectors()
-    print(f"Saved vectors for {count} PDF(s) in {SAMPLE_DOCS_DIR / '.vectors'}")
+    count = main.save_sample_vectors()
+    print(f"Saved vectors for {count} PDF(s) in {main.SAMPLE_DOCS_DIR / '.vectors'}")
+    ensure_collection(client_from_settings(), settings.qdrant_collection, settings.embedding_dim)
+    main._seed_sample_docs()
+    print(f"Saved search results for {main.save_example_retrievals()} example question(s)")

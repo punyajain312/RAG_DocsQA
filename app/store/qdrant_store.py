@@ -10,6 +10,19 @@ logger = logging.getLogger(__name__)
 
 _CLIENT: QdrantClient | None = None
 
+# Goes up whenever indexed content changes, so caches of search results and
+# answers can tell theirs are stale.
+_GENERATION = 0
+
+
+def generation() -> int:
+    return _GENERATION
+
+
+def _changed() -> None:
+    global _GENERATION
+    _GENERATION += 1
+
 
 def get_client(
     host: str, port: int, url: str = "", api_key: str = "", path: str = ""
@@ -86,6 +99,7 @@ def point_id(source_filename: str, chunk_id: str) -> str:
 
 def delete_document(client: QdrantClient, collection_name: str, source_filename: str) -> None:
     """Remove every chunk of one file."""
+    _changed()
     client.delete(
         collection_name=collection_name,
         points_selector=qdrant_models.FilterSelector(
@@ -138,6 +152,7 @@ def upsert_chunks(
     ]
 
     client.upsert(collection_name=collection_name, points=points)
+    _changed()
     logger.info("Upserted %d points into '%s'", len(points), collection_name)
     return len(points)
 

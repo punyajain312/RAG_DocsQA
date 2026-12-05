@@ -1,6 +1,8 @@
 """Pydantic request/response schemas for the API."""
 
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -22,7 +24,7 @@ class Citation(BaseModel):
 
 
 class QueryRequest(BaseModel):
-    question: str = Field(..., min_length=1)
+    question: str = Field(..., min_length=1, max_length=500)
     top_k: int | None = Field(default=None, ge=1, le=100)
 
 
@@ -31,6 +33,14 @@ class QueryResponse(BaseModel):
     citations: list[Citation]
     retrieved_count: int
     reranked_count: int
+    # "answer": drawn from the documents, with citations. "refusal": the
+    # documents don't answer it. "reply": not a question about the documents
+    # (a greeting, "who are you?"), answered without searching.
+    kind: Literal["answer", "refusal", "reply"] = "answer"
+    # How long each step took, in milliseconds.
+    timings_ms: dict[str, int] = {}
+    # True when the same question was answered before and this is that answer.
+    cached: bool = False
 
 
 class DocumentInfo(BaseModel):
@@ -45,6 +55,8 @@ class DocumentsResponse(BaseModel):
     uploads_open: bool
     # False for the first moments after a start, while the documents load.
     ready: bool
+    # Questions to suggest, when the bundled sample documents are loaded.
+    examples: list[str] = []
 
 
 class HealthResponse(BaseModel):

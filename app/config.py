@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     # Groq (free tier, key from console.groq.com)
     groq_api_key: str = ""
     groq_model: str = "openai/gpt-oss-120b"
+    # How hard a reasoning model (gpt-oss) thinks before it answers. Low was
+    # measured at about 30% faster and half the tokens, with the same answers
+    # on these documents. Empty leaves the model's default.
+    groq_reasoning_effort: str = "low"
 
     # Ollama (fully local, no API key)
     ollama_base_url: str = "http://localhost:11434"
@@ -61,7 +65,10 @@ class Settings(BaseSettings):
     rerank_batch_size: int = 4
 
     # Retrieval
-    retrieval_top_k: int = 20
+    # 15 candidates keep the same measured quality as 20 (Hit@1 0.94, Hit@5
+    # 1.00 on the hard questions) and rerank about a quarter faster; at 10 a
+    # hard question is lost. See "Speed" in the README.
+    retrieval_top_k: int = 15
     rerank_top_n: int = 5
 
     # Chunking

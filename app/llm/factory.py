@@ -15,7 +15,7 @@ def make_llm(settings) -> LLMClient:
             raise RuntimeError("GROQ_API_KEY is not set (get one free at console.groq.com)")
         from .groq_client import GroqClient
 
-        return GroqClient(settings.groq_api_key, settings.groq_model)
+        return GroqClient(settings.groq_api_key, settings.groq_model, settings.groq_reasoning_effort)
     if provider == "ollama":
         from .ollama_client import OllamaClient
 

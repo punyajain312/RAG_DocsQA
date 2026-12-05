@@ -20,9 +20,11 @@ MAX_WAIT_SECONDS = 30.0
 
 
 class GroqClient(LLMClient):
-    def __init__(self, api_key: str, model: str = "openai/gpt-oss-120b"):
+    def __init__(self, api_key: str, model: str = "openai/gpt-oss-120b", reasoning_effort: str = ""):
         self._api_key = api_key
         self._model = model
+        # Only the gpt-oss models take low/medium/high; others reject it.
+        self._reasoning_effort = reasoning_effort if "gpt-oss" in model else ""
 
     def complete(self, system_prompt: str, user_prompt: str) -> str:
         logger.debug("Calling Groq model '%s'", self._model)
@@ -34,6 +36,8 @@ class GroqClient(LLMClient):
             ],
             "temperature": 0.0,
         }
+        if self._reasoning_effort:
+            body["reasoning_effort"] = self._reasoning_effort
         # The free tier allows only a few thousand tokens a minute. A 429 says
         # how long to wait, so wait and try again instead of failing the query.
         for attempt in range(MAX_ATTEMPTS):

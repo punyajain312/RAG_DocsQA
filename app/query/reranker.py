@@ -73,7 +73,9 @@ def rerank(
     scores = list(reranker.rerank(query, texts, batch_size=settings.rerank_batch_size))
 
     scored = sorted(zip(scores, chunks), key=lambda x: x[0], reverse=True)
-    top = [chunk for _, chunk in scored[:top_n]]
+    # Copies, with the reranker's score attached: it says how relevant the
+    # best passage is, which decides whether the question is worth an LLM call.
+    top = [{**chunk, "rerank_score": float(score)} for score, chunk in scored[:top_n]]
     logger.info(
         "Reranked %d chunks -> kept top %d (best score=%.3f)",
         len(chunks),
