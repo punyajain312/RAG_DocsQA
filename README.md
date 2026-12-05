@@ -97,7 +97,8 @@ QDRANT_PATH=:memory: SEED_SAMPLE_DOCS=true uvicorn app.main:app
       "source": "employee_handbook.pdf",
       "page": 5,
       "chunk_id": "a3f2b1c0",
-      "text_snippet": "...provide at least two weeks written notice before resigning..."
+      "text_snippet": "...provide at least two weeks written notice before resigning...",
+      "text": "(the whole passage the model was shown)"
     }
   ],
   "retrieved_count": 20,

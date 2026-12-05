@@ -14,7 +14,11 @@ class Citation(BaseModel):
     source: str
     page: int
     chunk_id: str
+    # The first 200 characters, for a one-line preview.
     text_snippet: str
+    # The whole passage the model was shown, so a client can point to the
+    # sentence that supports the answer.
+    text: str
 
 
 class QueryRequest(BaseModel):

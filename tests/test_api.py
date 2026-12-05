@@ -142,6 +142,7 @@ def test_query_retrieves_the_matching_page_and_cites_it(client, llm):
     assert body["retrieved_count"] == 3
     top = body["citations"][0]
     assert (top["source"], top["page"]) == ("handbook.pdf", 1)
+    assert "24 days of paid leave" in top["text"]  # the whole passage, not a preview
     # The model was shown the excerpt with its source and page.
     assert "handbook.pdf, Page 1" in llm.last_prompt
     assert "24 days of paid leave" in llm.last_prompt

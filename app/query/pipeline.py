@@ -107,6 +107,7 @@ def answer_with_context(
             page=c["page_number"],
             chunk_id=c["chunk_id"],
             text_snippet=c["text"][:200].replace("\n", " "),
+            text=c["text"],
         )
         for c in final_chunks
     ]
