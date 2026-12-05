@@ -7,6 +7,8 @@ Usage:
     BASE_URL=http://localhost:8000 HAS_LLM=true python scripts/container_check.py
 """
 
+from __future__ import annotations
+
 import json
 import os
 import sys

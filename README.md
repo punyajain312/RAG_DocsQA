@@ -2,6 +2,8 @@
 
 Upload PDFs, ask questions in plain English, and get answers that are drawn only from those documents, with the page each one came from. When the documents don't contain the answer, it says so instead of guessing.
 
+**Live demo:** https://rag-docqa-3avp.onrender.com (a free server that sleeps when idle, so the first visit takes about a minute)
+
 [![CI](https://img.shields.io/github/actions/workflow/status/punyajain312/RAG_DocsQA/ci.yml?label=CI)](https://github.com/punyajain312/RAG_DocsQA/actions)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.111-green)](https://fastapi.tiangolo.com/)
