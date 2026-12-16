@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
 
 import app.main as main
+from app import deps, indexing, samples
 import app.query.pipeline as pipeline
 import app.store.qdrant_store as store
 from app.config import settings
@@ -71,9 +72,9 @@ def llm():
 def client(monkeypatch, llm):
     # A fresh in-memory Qdrant per test, so tests cannot affect each other.
     monkeypatch.setattr(store, "_CLIENT", QdrantClient(":memory:"))
-    monkeypatch.setattr(main, "embed_texts", lambda texts, model: [fake_vector(t) for t in texts])
+    monkeypatch.setattr(indexing, "embed_texts", lambda texts, model: [fake_vector(t) for t in texts])
     monkeypatch.setattr(pipeline, "embed_query", lambda q, model: fake_vector(q))
-    monkeypatch.setattr(main, "_get_llm", lambda: llm)
+    monkeypatch.setattr(deps, "get_llm", lambda: llm)
     monkeypatch.setattr(settings, "use_reranker", False)
     monkeypatch.setattr(settings, "ingest_api_key", "")
     monkeypatch.setattr(settings, "max_upload_mb", 20)
@@ -186,7 +187,7 @@ def test_missing_llm_key_is_reported_as_unavailable(client, monkeypatch):
     def no_key():
         raise RuntimeError("GROQ_API_KEY is not set")
 
-    monkeypatch.setattr(main, "_get_llm", no_key)
+    monkeypatch.setattr(deps, "get_llm", no_key)
     assert client.post("/query", json={"question": "leave?"}).status_code == 503
 
 
@@ -216,7 +217,7 @@ def test_ingest_key_is_enforced_when_configured(client, monkeypatch):
 
 
 def test_documents_lists_each_file_once_with_its_chunk_count(client):
-    assert main._ready.wait(5)
+    assert deps.ready.wait(5)
     assert client.get("/documents").json() == {"documents": [], "uploads_open": True, "ready": True, "examples": []}
     ingest(client, "handbook.pdf", HANDBOOK)
     ingest(client, "handbook.pdf", HANDBOOK)  # the same file again
@@ -249,37 +250,37 @@ def test_root_serves_the_web_page(client):
 def test_sample_docs_are_seeded_once_into_an_empty_collection(client, monkeypatch, tmp_path):
     (tmp_path / "a.pdf").write_bytes(HANDBOOK)
     (tmp_path / "b.pdf").write_bytes(IT_POLICY)
-    monkeypatch.setattr(main, "SAMPLE_DOCS_DIR", tmp_path)
+    monkeypatch.setattr(samples, "SAMPLE_DOCS_DIR", tmp_path)
 
-    main._seed_sample_docs()
+    samples.seed_sample_docs()
     assert point_count() == 3  # two handbook pages and one IT page
 
     # A second start-up must not index them again.
-    main._seed_sample_docs()
+    samples.seed_sample_docs()
     assert point_count() == 3
 
 
 def test_saved_vectors_are_used_instead_of_embedding_again(client, monkeypatch, tmp_path):
     (tmp_path / "a.pdf").write_bytes(HANDBOOK)
-    monkeypatch.setattr(main, "SAMPLE_DOCS_DIR", tmp_path)
-    assert main.save_sample_vectors() == 1
+    monkeypatch.setattr(samples, "SAMPLE_DOCS_DIR", tmp_path)
+    assert samples.save_sample_vectors() == 1
 
     def no_embedding(texts, model):
         raise AssertionError("the saved vectors should have been used")
 
-    monkeypatch.setattr(main, "embed_texts", no_embedding)
-    main._seed_sample_docs()
+    monkeypatch.setattr(indexing, "embed_texts", no_embedding)
+    samples.seed_sample_docs()
     assert point_count() == 2
 
 
 def test_saved_vectors_from_other_settings_are_not_used(client, monkeypatch, tmp_path):
     (tmp_path / "a.pdf").write_bytes(HANDBOOK)
-    monkeypatch.setattr(main, "SAMPLE_DOCS_DIR", tmp_path)
-    main.save_sample_vectors()
+    monkeypatch.setattr(samples, "SAMPLE_DOCS_DIR", tmp_path)
+    samples.save_sample_vectors()
     monkeypatch.setattr(settings, "chunk_tokens", settings.chunk_tokens + 100)
     embedded = []
-    monkeypatch.setattr(main, "embed_texts", lambda texts, model: embedded.append(len(texts)) or [fake_vector(t) for t in texts])
-    main._seed_sample_docs()
+    monkeypatch.setattr(indexing, "embed_texts", lambda texts, model: embedded.append(len(texts)) or [fake_vector(t) for t in texts])
+    samples.seed_sample_docs()
     assert embedded  # stale vectors were ignored and the PDF embedded again
 
 
@@ -340,34 +341,34 @@ def test_the_response_says_how_long_each_step_took(client):
 
 def test_examples_are_offered_only_when_the_sample_documents_are_loaded(client, monkeypatch, tmp_path):
     (tmp_path / "a.pdf").write_bytes(HANDBOOK)
-    monkeypatch.setattr(main, "SAMPLE_DOCS_DIR", tmp_path)
+    monkeypatch.setattr(samples, "SAMPLE_DOCS_DIR", tmp_path)
     assert client.get("/documents").json()["examples"] == []
-    main._seed_sample_docs()
-    assert client.get("/documents").json()["examples"] == main.EXAMPLE_QUESTIONS
+    samples.seed_sample_docs()
+    assert client.get("/documents").json()["examples"] == samples.EXAMPLE_QUESTIONS
 
 
 def test_saved_example_searches_skip_retrieval(client, monkeypatch, tmp_path, llm):
     (tmp_path / "a.pdf").write_bytes(HANDBOOK)
-    monkeypatch.setattr(main, "SAMPLE_DOCS_DIR", tmp_path)
-    main._seed_sample_docs()
-    main.save_example_retrievals()
+    monkeypatch.setattr(samples, "SAMPLE_DOCS_DIR", tmp_path)
+    samples.seed_sample_docs()
+    samples.save_example_retrievals()
     pipeline.clear_caches()
     store._CLIENT.delete_collection(settings.qdrant_collection)  # a fresh start
     main.ensure_collection(store._CLIENT, settings.qdrant_collection, settings.embedding_dim)
-    main._seed_sample_docs()  # loads the vectors and the saved searches
+    samples.seed_sample_docs()  # loads the vectors and the saved searches
 
     def no_embedding(q, model):
         raise AssertionError("a saved search should have been used")
 
     monkeypatch.setattr(pipeline, "embed_query", no_embedding)
-    body = client.post("/query", json={"question": main.EXAMPLE_QUESTIONS[0]}).json()
+    body = client.post("/query", json={"question": samples.EXAMPLE_QUESTIONS[0]}).json()
     assert body["timings_ms"].get("search_cached") == 1
 
 
 def test_questions_wait_for_the_warm_up(client, llm):
     ingest(client, "handbook.pdf", HANDBOOK)
-    main._ready.clear()
-    threading.Timer(0.3, main._ready.set).start()
+    deps.ready.clear()
+    threading.Timer(0.3, deps.ready.set).start()
     started = time.monotonic()
     assert client.post("/query", json={"question": "leave?"}).status_code == 200
     assert time.monotonic() - started >= 0.25
